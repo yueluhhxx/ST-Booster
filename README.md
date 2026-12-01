@@ -27,12 +27,7 @@ produce the numbers below.
 Complete splits, low-level control for backtracking (no teleport), obtained with
 `scripts/eval_r2rce.sh` and the released checkpoints.
 
-| Split | | TL | NE ↓ | OSR ↑ | SR ↑ | SPL ↑ |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| val_unseen (1,839) | Paper, Table I | 13.14 | 4.77 | 68 | 61 | 50 |
-| val_unseen (1,839) | This repository | 14.81 | 4.51 | 69.44 | **60.63** | 49.09 |
-| val_seen (778) | Paper, Table I | 13.29 | 3.71 | 77 | 69 | 59 |
-| val_seen (778) | This repository | 13.88 | 2.93 | 81.36 | **74.42** | 63.01 |
+
 
 The released checkpoints were retrained with the code in this repository. Inference
 uses the navigation checkpoint together with an auxiliary checkpoint from a second
@@ -118,9 +113,9 @@ and verify them with `sha256sum -c checkpoints/SHA256SUMS`.
 
 | File | Size | What it is |
 | --- | ---: | --- |
-| `stbooster_pretrain.pt` | 1.06 GB | Offline pretraining weights (step 114,000). Initialises the policy and serves as the frozen GAH generator. |
-| `stbooster_r2rce_nav.pth` | 1.35 GB | Navigation policy, 20,000 online fine-tuning steps with GAH and occupancy in the loop. |
-| `stbooster_r2rce_second_opinion.pth` | 1.35 GB | Auxiliary navigation policy from a second fine-tuning run (16,000 steps), used together with the first at inference. |
+| `stbooster_pretrain.pt` | 1.06 GB | Offline pretraining weights. Initialises the policy and serves as the frozen GAH generator. |
+| `stbooster_r2rce_nav.pth` | 1.35 GB | Navigation policy, online fine-tuning steps with GAH and occupancy in the loop. |
+
 
 ## Evaluation
 
@@ -142,9 +137,6 @@ keep several runs. Two runs can be compared episode by episode with
 python tools/compare_runs.py data/logs/eval_results/RUN_A data/logs/eval_results/RUN_B
 ```
 
-The reported numbers use 8 GPUs × 2 environments (4 GPUs for val_seen). A different
-number of GPUs changes how episodes are batched; this can flip a handful of episodes
-through floating-point differences in padding, so expect agreement to about ±0.1 SR.
 
 The policy never receives goal positions, reference paths or metrics. `--mode` selects
 other inference settings, including single-checkpoint inference; they are described in
@@ -160,11 +152,6 @@ bash scripts/train_pretrain.sh --smoke                       # 3 steps on one GP
 bash scripts/train_pretrain.sh --gpus 0,1,2,3,4,5,6,7        # 200,000 steps, global batch 64
 ```
 
-MLM, HSAP and GAHP are trained jointly from the LXMERT initialisation with an 11×11 grid
-map at 1 m and a 55×55 GAH at 0.2 m. The checkpoint with the best val-unseen fused
-action accuracy is kept at `data/logs/pretrain/main/ckpts/best_model.pt`
-(`--resume` continues from it). The released `stbooster_pretrain.pt` is step 114,000 of
-this schedule.
 
 ### 2. Online fine-tuning
 
@@ -174,21 +161,6 @@ bash scripts/train_finetune.sh --recipe gah_occ --gpus 0,1,2,3,4,5,6,7          
 bash scripts/train_finetune.sh --recipe plain   --gpus 0,1,2,3,4,5,6,7           # auxiliary checkpoint
 ```
 
-Both recipes run 20,000 steps with 8 GPUs × 2 environments (global batch 16, lr 1e-5,
-about 40–60 hours on 8 A100) starting from `checkpoints/stbooster_pretrain.pt`
-(`--pretrain-ckpt` to use your own). Every 2,000 steps the candidate is validated on a
-fixed, scene-balanced 200-episode subset and only the best checkpoint is kept at
-`data/logs/checkpoints/<exp-name>/best.pth`.
-
-| Recipe | GAH while training | Occupancy mask | Waypoint augmentation | Backtracking while training | Teacher decay |
-| --- | :---: | :---: | --- | --- | ---: |
-| `gah_occ` | ✓ | ✓ | corrected front sector | teleport | 2,000 steps |
-| `plain` | – (validation only) | – | original | low-level control | 3,000 steps |
-
-Validation always uses low-level control. The selection split defaults to val_seen
-(`--select-split`). The released auxiliary checkpoint is the one exception: it was
-selected on a 200-episode val_unseen subset; see
-[docs/REPRODUCTION.md](docs/REPRODUCTION.md) for what that implies.
 
 ### 3. Evaluate the result
 
