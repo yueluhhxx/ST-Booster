@@ -7,6 +7,7 @@ Modified from Nvidia Deep Learning Examples
 (https://github.com/NVIDIA/DeepLearningExamples/tree/master/PyTorch).
 """
 import random
+import os
 from typing import List, Dict, Tuple, Union, Iterator
 
 import torch
@@ -53,7 +54,14 @@ class MetaLoader:
         epoch_id = 0
         while True:
             if self.step % self.accum_steps == 0:
-                task_id = torch.multinomial(self.sampling_ratios, 1)
+                if os.environ.get('STBOOSTER_SMOKE') == '1':
+                    # Exercise every task once in release/config order.
+                    task_id = torch.tensor(
+                        [(self.step // self.accum_steps) % len(self.names)],
+                        device=self.device,
+                    )
+                else:
+                    task_id = torch.multinomial(self.sampling_ratios, 1)
                 if self.distributed:
                     # make sure all process is training same task
                     dist.broadcast(task_id, 0)
@@ -87,13 +95,31 @@ def move_to_cuda(batch: Union[List, Tuple, Dict, torch.Tensor], device: torch.de
     return batch
 
 
+def record_cuda_stream(batch: Union[List, Tuple, Dict, torch.Tensor], stream):
+    """Keep prefetched CUDA storage alive through its consumer stream."""
+    if isinstance(batch, torch.Tensor):
+        if batch.is_cuda:
+            batch.record_stream(stream)
+    elif isinstance(batch, (list, tuple)):
+        for item in batch:
+            record_cuda_stream(item, stream)
+    elif isinstance(batch, dict):
+        for item in batch.values():
+            record_cuda_stream(item, stream)
+
+
 class PrefetchLoader(object):
     """
-    overlap compute and cuda data transfer
+    Optionally overlap CUDA copies with compute when STBOOSTER_ASYNC_PREFETCH=1.
+    The default path keeps the original stream and ordering.
     """
     def __init__(self, loader, device: torch.device):
         self.loader = loader
         self.device = device
+        self.prefetch_stream = None
+        if (os.environ.get('STBOOSTER_ASYNC_PREFETCH') == '1'
+                and torch.device(device).type == 'cuda'):
+            self.prefetch_stream = torch.cuda.Stream(device=device)
 
     def __iter__(self):
         loader_it = iter(self.loader)
@@ -108,14 +134,23 @@ class PrefetchLoader(object):
 
     def preload(self, it):
         try:
-            self.batch = next(it)
+            batch = next(it)
         except StopIteration:
             self.batch = None
             return
-        self.batch = move_to_cuda(self.batch, self.device)
+        if self.prefetch_stream is None:
+            self.batch = move_to_cuda(batch, self.device)
+        else:
+            with torch.cuda.stream(self.prefetch_stream):
+                self.batch = move_to_cuda(batch, self.device)
 
     def next(self, it):
         batch = self.batch
+        if batch is not None and self.prefetch_stream is not None:
+            stream = torch.cuda.current_stream(self.device)
+            # Wait only for this batch; the next copy can overlap its consumer.
+            stream.wait_stream(self.prefetch_stream)
+            record_cuda_stream(batch, stream)
         self.preload(it)
         return batch
 

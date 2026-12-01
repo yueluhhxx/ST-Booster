@@ -22,6 +22,8 @@ import seaborn as sns
 from vlnce_baselines.models.utils import (
     angle_feature_with_ele, dir_angle_feature_with_ele, angle_feature_torch, length2mask)
 from vlnce_baselines.waypoint_pred.utils import nms
+from vlnce_baselines.models.booster.gah_geometry import rowcol_to_polar
+from vlnce_baselines.models.booster.gah_peaks import select_reachable_gah_peaks
 logger = logging.getLogger(__name__)
 
 try:
@@ -29,6 +31,13 @@ try:
 except (ImportError, AttributeError) as e:
     # logger.info("Better speed can be achieved with apex installed from https://www.github.com/nvidia/apex .")
     BertLayerNorm = torch.nn.LayerNorm
+
+
+def _gah_peak_mode():
+    mode = os.environ.get('ST_GAH_PEAK_MODE', 'legacy').strip().lower()
+    if mode not in ('legacy', 'nms', 'reachable_nms'):
+        raise ValueError('ST_GAH_PEAK_MODE must be legacy, nms, or reachable_nms')
+    return mode
 
 
 def gelu(x):
@@ -817,6 +826,42 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
         if config.fix_pano_embedding:
             for k, v in self.img_embeddings.named_parameters():
                 v.requires_grad = False
+
+    def _node_to_cell(self, gmap_embeds, gmap_step_ids, batch_bev_path_idxs):
+        """Project path-node features onto the local grid on the active GPU.
+
+        This matches the pretraining Node2Cell row/column convention and
+        avoids per-node CPU conversion and GPU synchronization.
+        """
+        paths = [torch.as_tensor(path, dtype=torch.long,
+                                 device=gmap_embeds.device)
+                 for path in batch_bev_path_idxs]
+        bev_path_idxs = torch.nn.utils.rnn.pad_sequence(
+            paths, batch_first=True, padding_value=-1
+        )
+        dim = self.bev_dim
+        _, num_steps = bev_path_idxs.shape
+        valid = bev_path_idxs.ge(0)
+        safe_idxs = bev_path_idxs.clamp_min(0)
+        node_coords = torch.stack((safe_idxs // dim, safe_idxs % dim), dim=-1).float()
+        axis = torch.arange(dim, device=gmap_embeds.device, dtype=torch.float32)
+        rows, cols = torch.meshgrid(axis, axis, indexing='ij')
+        cell_coords = torch.stack((rows, cols), dim=-1).reshape(1, dim * dim, 1, 2)
+        dists = torch.linalg.vector_norm(cell_coords - node_coords[:, None], dim=-1)
+        dmin = dists.amin(dim=1, keepdim=True)
+        dmax = dists.amax(dim=1, keepdim=True)
+        weights = (dmax - dists) / (dmax - dmin).clamp_min(1e-6)
+
+        step_ids = torch.arange(1, num_steps + 1, device=gmap_embeds.device)
+        matches = gmap_step_ids.unsqueeze(-1).eq(step_ids.view(1, 1, -1))
+        found = matches.any(dim=1)
+        node_positions = matches.to(torch.int32).argmax(dim=1)
+        node_features = gmap_embeds.gather(
+            1, node_positions.unsqueeze(-1).expand(-1, -1, gmap_embeds.size(-1))
+        )
+        weights = weights * (valid & found)[:, None]
+        weights = weights / valid.sum(dim=1).clamp_min(1)[:, None, None]
+        return torch.bmm(weights, node_features.float())
     
     def forward_txt(self, txt_ids, txt_masks):
         txt_token_type_ids = torch.zeros_like(txt_ids)
@@ -869,6 +914,12 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
         return cand_embeds, cand_masks
 
     def _inverse_discretize_polar_relpos(self, cands_xy):
+        if os.environ.get('ST_GAH_CORRECT_POLAR', '0') == '1':
+            return rowcol_to_polar(
+                cands_xy,
+                self.bev_dim * self.bev_detail_dim,
+                self.bev_detail_res,
+            )
         # 当前航路点在网格图中的中心位置
         cx = cy = (self.bev_dim * self.bev_detail_dim - 1) // 2
         max_positions = np.zeros_like(cands_xy, dtype=float)
@@ -949,11 +1000,20 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
         
         return ang_id, dis_id
 
-    def get_heatmap(self, ang_id, dis_id):
+    def get_heatmap(self, ang_id, dis_id, valid_mask=None):
         #获得热图
         path_matrix = np.zeros((self.batch_size, 120, 12), dtype=float)
+        if valid_mask is not None:
+            valid_mask = np.asarray(valid_mask, dtype=bool)
+            if valid_mask.shape != ang_id.shape or valid_mask.shape != dis_id.shape:
+                raise ValueError('GAH peak validity mask must match angle and distance IDs')
         for i in range(self.batch_size):
-            path_matrix[i][ang_id[i], dis_id[i]] = 1
+            if valid_mask is None:
+                path_matrix[i][ang_id[i], dis_id[i]] = 1
+            else:
+                if not valid_mask[i].any():
+                    continue  # No finite GAH prediction: contribute zero guidance.
+                path_matrix[i][ang_id[i][valid_mask[i]], dis_id[i][valid_mask[i]]] = 1
             gau_temp_in = np.concatenate(
             (
                 np.zeros((120,10)),
@@ -1050,41 +1110,9 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
         if not update_graph:
     
             #'''
-            g2b_map = []
-            #batch_bev_path_idxs = batch_bev_path_idxs.cpu().numpy()
-            for bs in range(len(batch_bev_path_idxs)):
-                id, = np.where(batch_bev_path_idxs[bs]!=-1)
-                bev_path_id = batch_bev_path_idxs[bs][id]
-                grid_y, grid_x = np.divmod(bev_path_id,self.bev_dim)
-                line_point = np.concatenate([grid_x[np.newaxis, :], grid_y[np.newaxis, :]], axis=0)
-                line_point = np.repeat(line_point[np.newaxis, :, :], self.bev_dim, axis=0)
-                line_point = np.repeat(line_point[np.newaxis, :, :, :], self.bev_dim, axis=0)
-                x, y = np.linspace(0,self.bev_dim-1,self.bev_dim), np.linspace(0,self.bev_dim-1,self.bev_dim)
-                xv, yv = np.meshgrid(x,y)
-                all_point = np.concatenate([yv[:, :, np.newaxis], xv[:, :, np.newaxis]], axis=2)
-                all_point = np.repeat(all_point[:, :, :, np.newaxis], line_point.shape[-1], axis=3)
-                dis_map_ = np.sqrt(np.sum((all_point - line_point)**2, axis=2))
-                dis_map_ = (np.max(dis_map_) - dis_map_)/(np.max(dis_map_) - np.min(dis_map_))
-
-                for kk in range(dis_map_.shape[2]): 
-                    dis_map_[:,:,kk] = (1 - (np.max(dis_map_[:,:,kk]) - dis_map_[:,:,kk])/(np.max(dis_map_[:,:,kk]) - np.min(dis_map_[:,:,kk]))) / id.shape[0]
-                    '''
-                    fig_path1 = './test_image' + 'target_%s'%bs
-                    fig1 = sns.heatmap(dis_map_[:,:,kk], cbar=False, square=True)
-                    scatter_fig1 = fig1.get_figure()
-                    scatter_fig1.savefig(fig_path1, dpi = 400)
-                    '''
-
-                dis_map_ = torch.tensor(dis_map_).to(device)
-                feature_map = torch.zeros([self.bev_dim, self.bev_dim]).unsqueeze(2).to(device)
-                for kk in range(id.shape[0]):
-                    index, = torch.where(gmap_step_ids[bs]==id[kk]+1)
-                    feature = (gmap_embeds[bs][index.item()].unsqueeze(0)).unsqueeze(0)
-                    feature = feature.expand(self.bev_dim, self.bev_dim, -1)
-                    feature_map = feature_map +  feature* dis_map_[:,:,kk].unsqueeze(2)#12,12,768
-                feature_map = feature_map.reshape([-1, feature_map.shape[2]])#144,768
-                g2b_map.append(feature_map)
-            g2b_map = torch.stack(g2b_map, dim=0).to(dtype=torch.float32)#bs, 144 768
+            g2b_map = self._node_to_cell(
+                gmap_embeds, gmap_step_ids, batch_bev_path_idxs
+            )
             #'''
             
 
@@ -1101,17 +1129,31 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
                 
                 map_logits = self.local_map_head(bev_embeds).squeeze(2) #bs, 121, 25
 
-                original_matrix = map_logits.to('cpu').numpy()
+                original_matrix = map_logits.float().cpu().numpy()
 
                 final_matrix = original_matrix.reshape(-1, self.bev_dim, self.bev_dim, self.bev_detail_dim, self.bev_detail_dim).transpose(0, 1, 3, 2, 4).reshape(-1, self.bev_dim*self.bev_detail_dim, self.bev_dim*self.bev_detail_dim)
 
-                max_positions = np.zeros((self.batch_size, 3, 2), dtype=int)
+                peak_mode = _gah_peak_mode()
+                valid_peak_mask = None
+                if peak_mode == 'legacy':
+                    max_positions = np.zeros((self.batch_size, 3, 2), dtype=int)
+                else:
+                    size = self.bev_dim * self.bev_detail_dim
+                    max_positions, _, valid_peak_mask = select_reachable_gah_peaks(
+                        final_matrix,
+                        top_k=3,
+                        map_resolution=self.bev_detail_res,
+                        min_radius_m=0.25 if peak_mode == 'reachable_nms' else 0.0,
+                        max_radius_m=3.0 if peak_mode == 'reachable_nms' else size * self.bev_detail_res,
+                        min_separation_m=0.75,
+                    )
                 batch_cand_coords = []
                 for i in range(self.batch_size):
-                    flat_indices = np.argsort(final_matrix[i].ravel())[-3:][::-1]
-                    x_coords, y_coords = np.unravel_index(flat_indices, (self.bev_dim*self.bev_detail_dim, self.bev_dim*self.bev_detail_dim))
-                    max_positions[i, :, 0] = x_coords
-                    max_positions[i, :, 1] = y_coords
+                    if peak_mode == 'legacy':
+                        flat_indices = np.argsort(final_matrix[i].ravel())[-3:][::-1]
+                        x_coords, y_coords = np.unravel_index(flat_indices, (self.bev_dim*self.bev_detail_dim, self.bev_dim*self.bev_detail_dim))
+                        max_positions[i, :, 0] = x_coords
+                        max_positions[i, :, 1] = y_coords
                     bev_cand_detail_idxs = batch_bev_cand_detail_idxs[i].cpu().numpy().reshape((1,-1))
                     cand_coords = np.concatenate((bev_cand_detail_idxs//(self.bev_dim*self.bev_detail_dim), bev_cand_detail_idxs%(self.bev_dim*self.bev_detail_dim)), axis=0).T#.transpose(0,1)
                     #relative_cand_positions = self._inverse_discretize_polar_relpos(cand_coords)
@@ -1123,7 +1165,10 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
                 
                 ang_id, dis_id = self.get_ang_dis_id(relative_positions)
                 
-                path_matrix = self.get_heatmap(ang_id, dis_id)
+                if peak_mode == 'legacy':
+                    path_matrix = self.get_heatmap(ang_id, dis_id)
+                else:
+                    path_matrix = self.get_heatmap(ang_id, dis_id, valid_peak_mask)
 
                 '''
                 fig_path2 = './' + 'map_%s'%(i)

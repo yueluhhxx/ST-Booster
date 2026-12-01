@@ -35,13 +35,11 @@ def extend_neg_masks(masks, dtype=None):
 
 def gen_seq_masks(seq_lens, max_len=None):
     if max_len is None:
-        max_len = max(seq_lens)
-    batch_size = len(seq_lens)
+        # Python max(tensor) compares one GPU scalar at a time and therefore
+        # synchronizes once per sequence.  One reduction gives the same size.
+        max_len = int(seq_lens.max().item())
     device = seq_lens.device
-
-    masks = torch.arange(max_len).unsqueeze(0).repeat(batch_size, 1).to(device)
-    masks = masks < seq_lens.unsqueeze(1)
-    return masks
+    return torch.arange(max_len, device=device).unsqueeze(0) < seq_lens.unsqueeze(1)
 
 def pad_tensors_wgrad(tensors, lens=None):
     """B x [T, ...] torch tensors"""
@@ -51,14 +49,11 @@ def pad_tensors_wgrad(tensors, lens=None):
     batch_size = len(tensors)
     hid = list(tensors[0].size()[1:])
 
-    device = tensors[0].device
-    dtype = tensors[0].dtype
-
     output = []
     for i in range(batch_size):
         if lens[i] < max_len:
             tmp = torch.cat(
-                [tensors[i], torch.zeros([max_len-lens[i]]+hid, dtype=dtype).to(device)],
+                [tensors[i], tensors[i].new_zeros([max_len-lens[i]]+hid)],
                 dim=0
             )
         else:

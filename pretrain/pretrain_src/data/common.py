@@ -9,6 +9,16 @@ import torch
 def pad_tensors(tensors, lens=None, pad=0):
     """B x [T, ...] torch tensors"""
     if lens is None:
+        # Most RGB/depth grid entries have the same fixed shape.  Stack them
+        # in one copy instead of zeroing a large output and assigning rows in
+        # Python.  Keep the original path for padding, dtype conversion and
+        # tensors that require gradients.
+        ref = tensors[0]
+        if (ref.device.type == 'cpu' and not ref.requires_grad and
+                all(t.shape == ref.shape and t.dtype == ref.dtype and
+                    t.device == ref.device and not t.requires_grad
+                    for t in tensors)):
+            return torch.stack(tensors, dim=0)
         lens = [t.size(0) for t in tensors]
     max_len = max(lens)
     bs = len(tensors)

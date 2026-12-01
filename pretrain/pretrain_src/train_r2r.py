@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import argparse
+import math
 import time
 from collections import defaultdict
 from easydict import EasyDict
@@ -32,11 +33,15 @@ from data.tasks import (
     MlmDataset, mlm_collate,
     MrcDataset, mrc_collate,
     SapDataset, sap_collate,
-    MapDataset, map_collate,
-    SemDataset, sem_collate)
+    MapDataset, map_collate)
 
 from model.pretrain_cmt import GlocalTextPathCMTPreTraining
-from utils.mlabel_utils import ID2LABEL, AUC, MultiLabelReport
+# The semantic-grid auxiliary task is not part of the paper's three-task R2R
+# pretraining recipe.  Its optional metrics module is absent from this release.
+try:
+    from utils.mlabel_utils import ID2LABEL, AUC, MultiLabelReport
+except ImportError:
+    ID2LABEL = AUC = MultiLabelReport = None
 
 def create_dataloaders(
     data_cfg, nav_db, tok, is_train: bool, device: torch.device, opts
@@ -49,9 +54,6 @@ def create_dataloaders(
         elif task_name == 'sap':
             task_dataset = SapDataset(nav_db, tok, end_vp_pos_ratio=0.2)
             task_collate_fn = sap_collate
-        elif task_name == 'sem':
-            task_dataset = SemDataset(nav_db, tok, end_vp_pos_ratio=0.2)
-            task_collate_fn = sem_collate
         elif task_name == 'map':
             task_dataset = MapDataset(nav_db, tok, end_vp_pos_ratio=0.2)
             task_collate_fn = map_collate
@@ -74,6 +76,8 @@ def create_dataloaders(
 
 def main(opts):
     default_gpu, n_gpu, device = set_cuda(opts)
+    gah_only = os.environ.get('STBOOSTER_GAH_ONLY') == '1'
+    gah_resume = os.environ.get('STBOOSTER_GAH_RESUME') == '1'
 
     if default_gpu:
         LOGGER.info(
@@ -104,12 +108,22 @@ def main(opts):
     for train_dataset_config in opts.train_datasets.values():
         model_config.pretrain_tasks.extend(train_dataset_config['tasks'])
     model_config.pretrain_tasks = set(model_config.pretrain_tasks)
+    if gah_only:
+        # Keep the complete pretrained architecture in the saved GAH model.
+        # The online value model requires the shared SAP and fusion tensors,
+        # even though this stage optimizes only the MAP/GAHP objective.
+        model_config.pretrain_tasks.update(('mlm', 'sap', 'map'))
 
-    tokenizer = AutoTokenizer.from_pretrained("../../bert_config/bert-base-uncased")
+    tokenizer = AutoTokenizer.from_pretrained("../bert_config/bert-base-uncased")
 
     # Prepare model
+    resume_state = None
     if opts.checkpoint:
-        checkpoint = torch.load(opts.checkpoint, map_location=lambda storage, loc: storage)
+        checkpoint = torch.load(opts.checkpoint, map_location='cpu')
+        if isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
+            if not gah_only or gah_resume:
+                resume_state = checkpoint
+            checkpoint = checkpoint['state_dict']
     else:
         checkpoint = {}
         if opts.init_pretrained == 'bert':
@@ -124,7 +138,7 @@ def main(opts):
             del tmp
         elif opts.init_pretrained == 'lxmert':
             tmp = torch.load(
-                'data/datasets/pretrained/LXMERT/model_LXRT.pth', 
+                '../data/pretrain/datasets/pretrained/LXMERT/model_LXRT.pth',
                 map_location=lambda storage, loc: storage
             )
             for param_name, param in tmp.items():
@@ -149,6 +163,13 @@ def main(opts):
     model = model_class.from_pretrained(
         pretrained_model_name_or_path=None, config=model_config, state_dict=checkpoint
     )
+    if gah_only:
+        train_mode = os.environ.get('STBOOSTER_GAH_TRAIN_MODE', 'head')
+        for name, parameter in model.named_parameters():
+            trainable = name.startswith('local_map_head.') or (
+                train_mode == 'encoder' and name.startswith('bert.')
+            )
+            parameter.requires_grad_(trainable)
     model.train()
     set_dropout(model, opts.dropout)
     model = wrap_model(model, device, opts.local_rank)
@@ -161,7 +182,7 @@ def main(opts):
         data_cfg.img_ft_file, data_cfg.dep_ft_file,
         data_cfg.img_grid_file, data_cfg.dep_grid_file,
         data_cfg.scanvp_cands_file, data_cfg.connectivity_dir,
-        data_cfg.sem_file,
+        data_cfg.get('sem_file'),
         image_prob_size=model_config.image_prob_size,
         image_feat_size=model_config.image_feat_size, 
         depth_feat_size=model_config.depth_feat_size,
@@ -174,7 +195,7 @@ def main(opts):
         data_cfg.img_ft_file, data_cfg.dep_ft_file,
         data_cfg.img_grid_file, data_cfg.dep_grid_file,
         data_cfg.scanvp_cands_file, data_cfg.connectivity_dir,
-        data_cfg.sem_file,
+        data_cfg.get('sem_file'),
         image_prob_size=model_config.image_prob_size,
         image_feat_size=model_config.image_feat_size, 
         depth_feat_size=model_config.depth_feat_size, 
@@ -187,7 +208,7 @@ def main(opts):
         data_cfg.img_ft_file, data_cfg.dep_ft_file,
         data_cfg.img_grid_file, data_cfg.dep_grid_file,
         data_cfg.scanvp_cands_file, data_cfg.connectivity_dir,
-        data_cfg.sem_file,
+        data_cfg.get('sem_file'),
         image_prob_size=model_config.image_prob_size,
         image_feat_size=model_config.image_feat_size, 
         depth_feat_size=model_config.depth_feat_size, 
@@ -218,9 +239,13 @@ def main(opts):
     global_step = 0
     optimizer = build_optimizer(model, opts)
     task2scaler = {t: i for i, t in enumerate(train_dataloaders.keys())}
-    if opts.checkpoint:
-        optim_ckpt = opts.checkpoint.replace('model_step', 'train_state')
-        optim_ckpt = torch.load(optim_ckpt, map_location='cpu')
+    if opts.checkpoint and (not gah_only or gah_resume):
+        if resume_state is not None:
+            optim_ckpt = resume_state
+        else:
+            optim_ckpt = torch.load(
+                opts.checkpoint.replace('model_step', 'train_state'), map_location='cpu'
+            )
         global_step = optim_ckpt['step']
         TB_LOGGER._global_step = global_step
         optimizer.load_state_dict(optim_ckpt['optimizer'])
@@ -228,7 +253,9 @@ def main(opts):
             pbar.update(global_step)
 
     if opts.fp16:
-        grad_scaler = GradScaler()
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        grad_scaler = GradScaler(enabled=(amp_dtype == torch.float16))
+        LOGGER.info('Mixed precision dtype: %s', amp_dtype)
 
     LOGGER.info(f"***** Running training with {opts.world_size} GPUs *****")
     LOGGER.info("  Batch size = %d", opts.train_batch_size if opts.local_rank == -1 else opts.train_batch_size * opts.world_size)
@@ -251,20 +278,26 @@ def main(opts):
     for step, (name, batch) in enumerate(meta_loader):
         # forward pass
         n_examples[name] += batch['txt_ids'].size(0)
-        n_in_units[name] += batch['txt_lens'].sum().item()
+        # Keep token counts on the GPU until the periodic throughput log.
+        n_in_units[name] += batch['txt_lens'].sum()
         task = name.split('_')[0]
         # print(name, task)
         # for k, v in batch.items():
         #     print(k, v.size())
         # continue
         if opts.fp16:
-            with autocast():
+            with autocast(dtype=amp_dtype):
                 loss = model(batch, task=task, compute_loss=True)
         else:
             loss = model(batch, task=task, compute_loss=True)
 
         n_loss_units[name] += loss.size(0)
         loss = loss.mean()  # loss is not normalized in model
+        loss_value = loss.item()
+        if not math.isfinite(loss_value):
+            raise RuntimeError(f'Non-finite {task} loss at optimizer step {global_step + 1}: {loss_value}')
+        if os.environ.get('STBOOSTER_SMOKE') == '1':
+            LOGGER.info('SMOKE train task=%s step=%d loss=%.6f', task, global_step + 1, loss_value)
 
         # backward pass
         if args.gradient_accumulation_steps > 1: # average loss 
@@ -276,7 +309,9 @@ def main(opts):
         else:
             loss.backward()
 
-        task2loss[name](loss.item())
+        task2loss[name](
+            loss.item() if args.gradient_accumulation_steps > 1 else loss_value
+        )
 
         # optimizer update and logging
         if (step + 1) % opts.gradient_accumulation_steps == 0:
@@ -285,7 +320,7 @@ def main(opts):
             # learning rate scheduling
             lr_this_step = get_lr_sched(global_step, opts)
             for param_group in optimizer.param_groups:
-                param_group['lr'] = lr_this_step
+                param_group['lr'] = lr_this_step * param_group.get('lr_scale', 1.0)
             TB_LOGGER.add_scalar('lr', lr_this_step, global_step)
 
             # log loss
@@ -302,12 +337,15 @@ def main(opts):
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     model.parameters(), opts.grad_norm
                 )
+                grad_norm_value = grad_norm.item()
+                if not math.isfinite(grad_norm_value):
+                    raise RuntimeError(f'Non-finite gradient norm for {task} at step {global_step}')
                 # print(step, name, grad_norm)
                 # for k, v in model.named_parameters():
                 #     if v.grad is not None:
                 #         v = torch.norm(v).data.item()
                 #         print(k, v)
-                TB_LOGGER.add_scalar('grad_norm', grad_norm, global_step)
+                TB_LOGGER.add_scalar('grad_norm', grad_norm_value, global_step)
             if opts.fp16:
                 grad_scaler.step(optimizer)
                 grad_scaler.update()
@@ -379,18 +417,27 @@ def validate_mlm(model, val_loader):
     val_loss = 0
     n_correct = 0
     n_word = 0
+    batch_metrics = []
     st = time.time()
     for i, batch in enumerate(val_loader):
         scores = model(batch, task='mlm', compute_loss=False)
         labels = batch['txt_labels']
         labels = labels[labels != -1]
         loss = F.cross_entropy(scores, labels, reduction='sum')
-        val_loss += loss.item()
-        n_correct += (scores.max(dim=-1)[1] == labels).sum().item()
+        correct = (scores.max(dim=-1)[1] == labels).sum()
+        # float32 losses and integer counts convert exactly to float64.  Keep
+        # the per-batch scalars on the GPU, then reproduce the original Python
+        # accumulation order after one device-to-host transfer.
+        batch_metrics.append(torch.stack((loss.double(), correct.double())))
         n_word += labels.numel()
-    val_loss = sum(all_gather(val_loss))
-    n_correct = sum(all_gather(n_correct))
-    n_word = sum(all_gather(n_word))
+    if batch_metrics:
+        for batch_loss, batch_correct in torch.stack(batch_metrics).cpu().tolist():
+            val_loss += batch_loss
+            n_correct += int(batch_correct)
+    gathered = all_gather((val_loss, n_correct, n_word))
+    val_loss = sum(values[0] for values in gathered)
+    n_correct = sum(values[1] for values in gathered)
+    n_word = sum(values[2] for values in gathered)
     tot_time = time.time()-st
     val_loss /= n_word
     acc = n_correct / n_word
@@ -407,25 +454,40 @@ def validate_sap(model, val_loader):
     val_gloss, val_lloss, val_floss = 0, 0, 0
     n_gcorrect, n_lcorrect, n_fcorrect = 0, 0, 0
     n_data = 0
+    batch_metrics = []
     st = time.time()
     for i, batch in enumerate(val_loader):
         global_logits, local_logits, fused_logits, global_act_labels, local_act_labels = \
             model(batch, task='sap', compute_loss=False)
-        val_gloss += F.cross_entropy(global_logits, global_act_labels, reduction='sum').data.item()
-        val_lloss += F.cross_entropy(local_logits, local_act_labels, reduction='sum').data.item()
-        val_floss += F.cross_entropy(fused_logits, global_act_labels, reduction='sum').data.item()
-        n_gcorrect += torch.sum(torch.argmax(global_logits, 1) == global_act_labels).item()
-        n_lcorrect += torch.sum(torch.argmax(local_logits, 1) == local_act_labels).item()
-        n_fcorrect += torch.sum(torch.argmax(fused_logits, 1) == global_act_labels).item()
+        batch_metrics.append(torch.stack((
+            F.cross_entropy(global_logits, global_act_labels, reduction='sum').double(),
+            F.cross_entropy(local_logits, local_act_labels, reduction='sum').double(),
+            F.cross_entropy(fused_logits, global_act_labels, reduction='sum').double(),
+            torch.sum(torch.argmax(global_logits, 1) == global_act_labels).double(),
+            torch.sum(torch.argmax(local_logits, 1) == local_act_labels).double(),
+            torch.sum(torch.argmax(fused_logits, 1) == global_act_labels).double(),
+        )))
         n_data += len(global_act_labels)
 
-    n_data = sum(all_gather(n_data))
-    val_gloss = sum(all_gather(val_gloss)) / n_data
-    val_lloss = sum(all_gather(val_lloss)) / n_data
-    val_floss = sum(all_gather(val_floss)) / n_data
-    gacc = sum(all_gather(n_gcorrect)) / n_data
-    lacc = sum(all_gather(n_lcorrect)) / n_data
-    facc = sum(all_gather(n_fcorrect)) / n_data
+    if batch_metrics:
+        for gloss, lloss, floss, gcorrect, lcorrect, fcorrect in \
+                torch.stack(batch_metrics).cpu().tolist():
+            val_gloss += gloss
+            val_lloss += lloss
+            val_floss += floss
+            n_gcorrect += int(gcorrect)
+            n_lcorrect += int(lcorrect)
+            n_fcorrect += int(fcorrect)
+
+    gathered = all_gather((n_data, val_gloss, val_lloss, val_floss,
+                           n_gcorrect, n_lcorrect, n_fcorrect))
+    n_data = sum(values[0] for values in gathered)
+    val_gloss = sum(values[1] for values in gathered) / n_data
+    val_lloss = sum(values[2] for values in gathered) / n_data
+    val_floss = sum(values[3] for values in gathered) / n_data
+    gacc = sum(values[4] for values in gathered) / n_data
+    lacc = sum(values[5] for values in gathered) / n_data
+    facc = sum(values[6] for values in gathered) / n_data
     
     tot_time = time.time()-st
     val_log = {'gloss': val_gloss, 'lloss': val_lloss, 'floss': val_floss,
@@ -439,26 +501,33 @@ def validate_sap(model, val_loader):
 @torch.no_grad()
 def validate_map(model, val_loader):
     LOGGER.info("start running MAP validation...")
-    map_loss = 0
+    map_loss = 0.0
+    n_values = 0
     criterion_mse = torch.nn.MSELoss(reduction='none')
+    batch_losses = []
     st = time.time()
-    step_ = 0
     for i, batch in enumerate(val_loader):
         map_logits, bev_detail_map = model(batch, task='map', compute_loss=False)
-        map_loss_i = criterion_mse(map_logits, bev_detail_map).reshape(-1, map_logits.shape[-1])
-        map_loss += map_loss_i.mean().data.item()
-        step_ += 1
-   
-    acc = map_loss/step_
+        map_loss_i = criterion_mse(map_logits.float(), bev_detail_map.float())
+        batch_losses.append(map_loss_i.sum())
+        n_values += map_loss_i.numel()
+
+    if batch_losses:
+        for batch_loss in torch.stack(batch_losses).cpu().tolist():
+            map_loss += batch_loss
+    gathered = all_gather((map_loss, n_values))
+    acc = sum(values[0] for values in gathered) / sum(values[1] for values in gathered)
     tot_time = time.time()-st
     val_log = {'loss': acc}
              
     LOGGER.info(f"validation finished in {int(tot_time)} seconds, "
-                f"acc: {acc*100:.2f}")
+                f"MSE: {acc:.6f}")
     return val_log
 
 @torch.no_grad()
 def validate_sem(model, val_loader):
+    if AUC is None:
+        raise RuntimeError('The optional semantic-grid metrics module is unavailable')
     LOGGER.info("start running SEM validation...")
     val_loss = 0
     n_grid = 0

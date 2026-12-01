@@ -44,7 +44,9 @@ def main():
         nargs=argparse.REMAINDER,
         help="Modify config options from command line",
     )
-    parser.add_argument('--local_rank', type=int, default=0, help="local gpu id")
+    parser.add_argument('--local_rank', '--local-rank', type=int,
+                        default=int(os.environ.get('LOCAL_RANK', '0')),
+                        help="local gpu id")
     args = parser.parse_args()
     run_exp(**vars(args))
 
@@ -81,9 +83,10 @@ def run_exp(exp_name: str, exp_config: str,
     os.system("mkdir -p data/logs/running_log")
     logger.add_filehandler('data/logs/running_log/'+config.LOG_FILE)
 
-    random.seed(config.TASK_CONFIG.SEED)
-    np.random.seed(config.TASK_CONFIG.SEED)
-    torch.manual_seed(config.TASK_CONFIG.SEED)
+    seed = config.TASK_CONFIG.SEED + local_rank
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = False
     if torch.cuda.is_available():

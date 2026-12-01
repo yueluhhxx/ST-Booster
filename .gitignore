@@ -1,0 +1,12 @@
+# data, checkpoints and run outputs are never committed
+/data
+/bert_config
+/checkpoints/*.pt
+/checkpoints/*.pth
+__pycache__/
+*.pyc
+*.log
+/pretrain/runs/
+/pretrain/snap_pt/
+bev.png
+bev_masks.png

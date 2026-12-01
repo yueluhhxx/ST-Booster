@@ -152,14 +152,12 @@ class ProjectorUtils():
             y = z * (v-cv) / fy
         """
         shape = depth.shape
-        if (
-            shape[0] == self.batch_size
-            and shape[1] == self.fmh
-            and shape[2] == self.fmw
-        ):
-            x_scale = self.x_scale
-            y_scale = self.y_scale
-            ones = self.ones
+        if shape[1] == self.fmh and shape[2] == self.fmw:
+            # Camera intrinsics and pixel coordinates are identical for all
+            # views.  Reuse the precomputed single-view grid for any batch.
+            x_scale = self.x_scale[:1].expand(shape[0], -1, -1)
+            y_scale = self.y_scale[:1].expand(shape[0], -1, -1)
+            ones = self.ones[:1].expand(shape[0], -1, -1, -1)
         else:
             x_scale, y_scale, ones = self.compute_scaling_params(
                 shape[0], shape[1], shape[2]
@@ -387,35 +385,33 @@ class PointCloud(ProjectorUtils):
         pc_feat: (bs, N, 768)
         N=12*14*14
         '''
-        bevs, ob_masks = [], []
-
-        for pc_i, no_depth_mask_i, pc_feat_i in zip(pc, no_depth_mask, pc_feat):
-            # discretize point cloud
-            vertex_to_rgb_ft = pc_feat_i.clone()#
-            vertex_to_map_xz = (pc_i[:, [0,2]]/self.map_res + (self.map_dim-1)/2).round()
-            outside_mask = (vertex_to_map_xz[:, 0] >= self.map_dim) +\
-                           (vertex_to_map_xz[:, 1] >= self.map_dim) +\
-                           (vertex_to_map_xz[:, 0] < 0) +\
-                           (vertex_to_map_xz[:, 1] < 0)
-            above_mask = (pc_i[:, 1] >  0.5)#N
-            mask = no_depth_mask_i | outside_mask | above_mask#N
-            vertex_to_rgb_ft = vertex_to_rgb_ft[~mask]#(N-mask)*768
-            vertex_to_map_xz = vertex_to_map_xz[~mask]#N*2
-
-            # scatter feat
-            feat_index = (self.map_dim * vertex_to_map_xz[:, 1] + vertex_to_map_xz[:, 0]).long()
-            flat_bev = scatter_mean(vertex_to_rgb_ft, 
-                                    feat_index, 
-                                    dim=0, 
-                                    dim_size=self.map_dim*self.map_dim)
-            bev = flat_bev.reshape(self.map_dim, self.map_dim, pc_feat.shape[-1])
-            ob_mask = ~((bev.max(dim=-1)[0]==0) & (bev.min(dim=-1)[0]==0))#all 0
-            bevs.append(bev)
-            ob_masks.append(ob_mask)
-
-        bevs = torch.stack(bevs, dim=0)
-        ob_masks = torch.stack(ob_masks, dim=0)
-
+        # A per-view boolean index synchronizes the GPU once for every view.
+        # Give each view a disjoint map-cell range so all views need only one
+        # mask operation and one scatter_mean.  The cell mean is unchanged.
+        batch_size, _, feat_size = pc_feat.shape
+        vertex_to_map_xz = (
+            pc[..., [0, 2]] / self.map_res + (self.map_dim - 1) / 2
+        ).round()
+        outside_mask = (
+            (vertex_to_map_xz[..., 0] >= self.map_dim)
+            | (vertex_to_map_xz[..., 1] >= self.map_dim)
+            | (vertex_to_map_xz[..., 0] < 0)
+            | (vertex_to_map_xz[..., 1] < 0)
+        )
+        valid = ~(no_depth_mask | outside_mask | (pc[..., 1] > 0.5))
+        map_cells = self.map_dim * self.map_dim
+        offsets = torch.arange(batch_size, device=pc.device)[:, None] * map_cells
+        feat_index = (
+            self.map_dim * vertex_to_map_xz[..., 1] + vertex_to_map_xz[..., 0]
+        ).long() + offsets
+        flat_bev = scatter_mean(
+            pc_feat[valid], feat_index[valid], dim=0,
+            dim_size=batch_size * map_cells,
+        )
+        bevs = flat_bev.reshape(batch_size, self.map_dim, self.map_dim, feat_size)
+        ob_masks = ~(
+            (bevs.max(dim=-1)[0] == 0) & (bevs.min(dim=-1)[0] == 0)
+        )
         return bevs, ob_masks
     
     @torch.no_grad()

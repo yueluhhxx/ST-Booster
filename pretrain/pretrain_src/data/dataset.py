@@ -69,6 +69,29 @@ class ReverieTextPathData(object):
         self.act_visited_node = act_visited_node
 
         self.in_memory = in_memory
+        self._h5_handles = {}
+        # An optional lossless float16 NPY copy avoids repeatedly decompressing
+        # the 35 GB gzip HDF5.  Open the mmap lazily in each loader worker.
+        self._grid_cache_index = None
+        self._grid_cache_path = None
+        self._grid_cache_handle = None
+        self._grid_cache_pid = None
+        cache_dir = os.environ.get('STBOOSTER_GRID_CACHE_DIR')
+        if cache_dir:
+            manifest_path = os.path.join(cache_dir, 'keys.json')
+            with open(manifest_path, 'r') as handle:
+                manifest = json.load(handle)
+            cache_path = os.path.join(cache_dir, 'grid_float16.npy')
+            if not os.path.isfile(cache_path):
+                raise FileNotFoundError(cache_path)
+            if os.path.realpath(manifest['source']) != os.path.realpath(img_grid_file):
+                raise ValueError('Grid cache source does not match img_grid_file')
+            if manifest['dtype'] != 'float16' or manifest['shape'][1:] != [12, 196, 768]:
+                raise ValueError('Unexpected grid cache dtype or shape')
+            self._grid_cache_index = {key: index for index, key in enumerate(manifest['keys'])}
+            if len(self._grid_cache_index) != manifest['shape'][0]:
+                raise ValueError('Grid cache key count or uniqueness mismatch')
+            self._grid_cache_path = cache_path
         if self.in_memory:
             self._feature_store = {}
             self._feature_store_depth = {}
@@ -99,19 +122,18 @@ class ReverieTextPathData(object):
         if self.in_memory and key in self._feature_store:
             view_fts, obj_fts, obj_attrs = self._feature_store[key]
         else:
-            with h5py.File(self.img_ft_file, 'r') as f:
-                view_fts = f[key][...].astype(np.float32)
+            view_fts = self._h5(self.img_ft_file)[key][...].astype(np.float32)
 
             obj_attrs = {}
             obj_fts = np.zeros((0, self.obj_feat_size+self.obj_prob_size), dtype=np.float32)
             if self.obj_ft_file is not None:
-                with h5py.File(self.obj_ft_file, 'r') as f:
-                    if key in f:
-                        obj_fts = f[key][...].astype(np.float32)
-                        obj_fts = obj_fts[:self.max_objects]
-                        for attr_key, attr_value in f[key].attrs.items():
-                            if attr_key in ['directions', 'sizes', 'bboxes', 'obj_ids']:
-                                obj_attrs[attr_key] = attr_value[:self.max_objects]
+                f = self._h5(self.obj_ft_file)
+                if key in f:
+                    obj_fts = f[key][...].astype(np.float32)
+                    obj_fts = obj_fts[:self.max_objects]
+                    for attr_key, attr_value in f[key].attrs.items():
+                        if attr_key in ['directions', 'sizes', 'bboxes', 'obj_ids']:
+                            obj_attrs[attr_key] = attr_value[:self.max_objects]
             if self.in_memory:
                 self._feature_store[key] = (view_fts, obj_fts, obj_attrs)
 
@@ -119,13 +141,39 @@ class ReverieTextPathData(object):
 
     def get_scanvp_grid_feature(self, scan, viewpoint):
         key = '%s_%s' % (scan, viewpoint)
-        with h5py.File(self.img_grid_file, 'r') as f:
-            rgbs = f[key][...].astype(np.float32)#12*196*768
-        with h5py.File(self.dep_grid_file, 'r') as f:
-            depths = f[key][...].astype(np.float32)
-        with h5py.File(self.sem_file, 'r') as f:
-            sems = f[key][...].astype(np.uint8)
+        if self._grid_cache_index is None:
+            rgbs = self._h5(self.img_grid_file)[key][...]
+        else:
+            # Copy the read-only mmap row for torch.from_numpy and keep the
+            # source float16 values until the batch reaches the GPU.
+            rgbs = np.array(self._grid_cache()[self._grid_cache_index[key]], copy=True)
+        depths = self._h5(self.dep_grid_file)[key][...].astype(np.float32)
+        # The R2R MLM/HSAP/GAHP run has no semantic-grid input.  Reading a
+        # semantic file (and expanding it to 40 one-hot channels) used to be
+        # unconditional even though none of these tasks consumes it.
+        sems = None
+        if self.sem_file is not None:
+            sems = self._h5(self.sem_file)[key][...].astype(np.uint8)
         return rgbs, depths, sems
+
+    def _grid_cache(self):
+        pid = os.getpid()
+        if self._grid_cache_handle is None or self._grid_cache_pid != pid:
+            self._grid_cache_handle = np.load(self._grid_cache_path, mmap_mode='r')
+            self._grid_cache_pid = pid
+        return self._grid_cache_handle
+
+    def _h5(self, path):
+        # One read-only handle per file and worker process.  Reopening the
+        # 33 GB grid HDF5 for each viewpoint dominated input latency.
+        pid = os.getpid()
+        item = self._h5_handles.get(path)
+        if item is None or item[0] != pid:
+            if item is not None:
+                item[1].close()
+            item = (pid, h5py.File(path, 'r'))
+            self._h5_handles[path] = item
+        return item[1]
 
     def get_obj_label(self, item, last_vp_objids):
         gt_obj_id = item['instr_id'].split('_')[1]
@@ -434,7 +482,8 @@ class ReverieTextPathData(object):
 
         x, y, z = self.graphs[scan].nodes[cur_vp]['position'][:3]
         rgbs, depths, sems = self.get_scanvp_grid_feature(scan, cur_vp)   # idx0: view 12
-        sems = np.eye(MP3D_CAT)[sems.flatten()]
+        if sems is not None:
+            sems = np.eye(MP3D_CAT, dtype=np.float32)[sems.flatten()]
 
         # camera to world
         xyzhe = np.zeros([12, 5]).astype(np.float32)
@@ -485,7 +534,8 @@ class ReverieTextPathData(object):
         for ll in range(len(gt_path)):
             x, y, z = self.graphs[scan].nodes[gt_path[ll]]['position'][:3]
             rgbs, depths, sems = self.get_scanvp_grid_feature(scan, gt_path[ll])   # idx0: view 12
-            sems = np.eye(MP3D_CAT)[sems.flatten()]
+            if sems is not None:
+                sems = np.eye(MP3D_CAT, dtype=np.float32)[sems.flatten()]
 
             # camera to world
             xyzhe = np.zeros([12, 5]).astype(np.float32)
@@ -704,10 +754,8 @@ class R2RTextPathData(ReverieTextPathData):
             view_fts = self._feature_store[key]
             dep_fts = self._feature_store_depth[key]
         else:
-            with h5py.File(self.img_ft_file, 'r') as f:
-                view_fts = f[key][...].astype(np.float32)#36,512
-            with h5py.File(self.dep_ft_file, 'r') as f:
-                dep_fts = f[key][...].astype(np.float32)#36,128
+            view_fts = self._h5(self.img_ft_file)[key][...].astype(np.float32)
+            dep_fts = self._h5(self.dep_ft_file)[key][...].astype(np.float32)
             if self.in_memory:
                 self._feature_store[key] = view_fts
                 self._feature_store_depth[key] = dep_fts
@@ -830,7 +878,7 @@ class R2RTextPathData(ReverieTextPathData):
         gau_target = gaussian_filter(
             path_matrix,
             sigma=(2,2),
-            mode='wrap',
+            mode='constant',
         )
 
         gau_target_maxnorm = gau_target / gau_target.max()
@@ -1031,4 +1079,4 @@ class R2RTextPathData(ReverieTextPathData):
             last_vp_angles = view_angles
 
         return traj_view_img_fts, traj_view_dep_fts, traj_loc_fts, traj_nav_types, traj_cand_vpids, last_vp_angles
-  
+

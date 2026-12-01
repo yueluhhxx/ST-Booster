@@ -36,7 +36,7 @@ from vlnce_baselines.models.utils import (
 import math
 import random
 from skimage import measure
-use_map = True
+use_map = False  # ST-Booster VLN-CE observations have no radial occupancy sensor.
 @baseline_registry.register_policy
 class Valuemap(ILPolicy):
     def __init__(
