@@ -1,5 +1,6 @@
 import random
 import math
+import os
 import numpy as np
 
 import torch
@@ -9,6 +10,10 @@ from torch.nn.utils.rnn import pad_sequence
 from .common import pad_tensors, gen_seq_masks
 
 BEV_DIM=11
+
+
+def reuse_last_bev():
+    return os.environ.get('STBOOSTER_REUSE_LAST_BEV') == '1'
 
 ############### Masked Language Modeling ###############
 def random_word(tokens, vocab_range, mask):
@@ -86,6 +91,24 @@ class MlmDataset(Dataset):
         output['txt_ids'] = torch.LongTensor(txt_ids)
         output['txt_labels'] = torch.LongTensor(txt_labels)
 
+        # MLM uses the same hierarchical path/BEV encoder as HSAP and GAHP.
+        # The released dataset omitted these inputs, causing lift_path_splat
+        # to fail on every MLM batch.
+        output['rgbses'] = [torch.from_numpy(x) for x in inputs['rgbses']]
+        output['depthses'] = [torch.from_numpy(x) for x in inputs['depthses']]
+        output['T_c2ws'] = [torch.from_numpy(x) for x in inputs['T_c2ws']]
+        output['T_w2cs'] = [torch.from_numpy(x) for x in inputs['T_w2cs']]
+        output['S_w2cs'] = [torch.from_numpy(x) for x in inputs['S_w2cs']]
+        output['bev_cand_idxses'] = [torch.from_numpy(x) for x in inputs['bev_cand_idxses']]
+        output['bev_gpos_ftses'] = [torch.from_numpy(x) for x in inputs['bev_gpos_ftses']]
+        output['bev_nav_maskses'] = []
+        output['bev_maskses'] = []
+        for cand_idxs in output['bev_cand_idxses']:
+            nav_mask = torch.zeros(BEV_DIM * BEV_DIM, dtype=torch.bool)
+            nav_mask[cand_idxs] = True
+            output['bev_nav_maskses'].append(nav_mask)
+            output['bev_maskses'].append(torch.ones(BEV_DIM * BEV_DIM, dtype=torch.bool))
+
         output['traj_view_img_fts'] = [torch.from_numpy(x) for x in inputs['traj_view_img_fts']]
         output['traj_view_dep_fts'] = [torch.from_numpy(x) for x in inputs['traj_view_dep_fts']]
         if 'traj_obj_img_fts' in inputs:
@@ -101,11 +124,12 @@ class MlmDataset(Dataset):
         output['gmap_pos_fts'] = torch.from_numpy(inputs['gmap_pos_fts'])
         output['gmap_pair_dists'] = torch.from_numpy(inputs['gmap_pair_dists'])
 
-        output['rgbs'] = torch.from_numpy(inputs['rgbs']).reshape(12, 14, 14, 768)
-        output['depths'] = torch.from_numpy(inputs['depths']).reshape(12, 1, 14, 14)
-        output['T_c2w'] = torch.from_numpy(inputs['T_c2w'])
-        output['T_w2c'] = torch.from_numpy(inputs['T_w2c'])
-        output['S_w2c'] = torch.from_numpy(inputs['S_w2c'])
+        if not reuse_last_bev():
+            output['rgbs'] = torch.from_numpy(inputs['rgbs']).reshape(12, 14, 14, 768)
+            output['depths'] = torch.from_numpy(inputs['depths']).reshape(12, 1, 14, 14)
+            output['T_c2w'] = torch.from_numpy(inputs['T_c2w'])
+            output['T_w2c'] = torch.from_numpy(inputs['T_w2c'])
+            output['S_w2c'] = torch.from_numpy(inputs['S_w2c'])
         output['bev_masks'] = torch.ones(BEV_DIM * BEV_DIM).bool()
         output['bev_nav_masks'] = torch.zeros(BEV_DIM * BEV_DIM).bool()
         output['bev_nav_masks'][inputs['bev_cand_idxs']] = True
@@ -129,6 +153,10 @@ def mlm_collate(inputs):
     )
     batch['traj_view_img_fts'] = pad_tensors(sum(batch['traj_view_img_fts'], []))
     batch['traj_view_dep_fts'] = pad_tensors(sum(batch['traj_view_dep_fts'], []))
+    for key in ('bev_gpos_ftses', 'rgbses', 'depthses', 'T_c2ws',
+                'T_w2cs', 'S_w2cs', 'bev_cand_idxses',
+                'bev_nav_maskses', 'bev_maskses'):
+        batch[key] = pad_tensors(sum(batch[key], []))
     if 'traj_obj_img_fts' in batch:
         batch['traj_vp_obj_lens'] = torch.LongTensor(
             sum([[len(y) for y in x] for x in batch['traj_obj_img_fts']], [])
@@ -150,11 +178,12 @@ def mlm_collate(inputs):
     batch['gmap_pair_dists'] = gmap_pair_dists
 
     # bev batches
-    batch['rgbs'] = pad_tensors(batch['rgbs'])
-    batch['depths'] = pad_tensors(batch['depths'])
-    batch['T_c2w'] = pad_tensors(batch['T_c2w'])
-    batch['T_w2c'] = pad_tensors(batch['T_w2c'])
-    batch['S_w2c'] = pad_tensors(batch['S_w2c'])
+    if 'rgbs' in batch:
+        batch['rgbs'] = pad_tensors(batch['rgbs'])
+        batch['depths'] = pad_tensors(batch['depths'])
+        batch['T_c2w'] = pad_tensors(batch['T_c2w'])
+        batch['T_w2c'] = pad_tensors(batch['T_w2c'])
+        batch['S_w2c'] = pad_tensors(batch['S_w2c'])
     batch['bev_masks'] = pad_tensors(batch['bev_masks'])
     batch['bev_nav_masks'] = pad_tensors(batch['bev_nav_masks'])
     batch['bev_cand_idxs'] = pad_tensors(batch['bev_cand_idxs'])
@@ -356,11 +385,12 @@ class SapDataset(Dataset):
             masks[output['bev_cand_idxses'][ii]] = True
             output['bev_nav_maskses'].append(masks)
 
-        output['rgbs'] = torch.from_numpy(inputs['rgbs']).reshape(12, 14, 14, 768)
-        output['depths'] = torch.from_numpy(inputs['depths']).reshape(12, 1, 14, 14)
-        output['T_c2w'] = torch.from_numpy(inputs['T_c2w'])
-        output['T_w2c'] = torch.from_numpy(inputs['T_w2c'])
-        output['S_w2c'] = torch.from_numpy(inputs['S_w2c'])
+        if not reuse_last_bev():
+            output['rgbs'] = torch.from_numpy(inputs['rgbs']).reshape(12, 14, 14, 768)
+            output['depths'] = torch.from_numpy(inputs['depths']).reshape(12, 1, 14, 14)
+            output['T_c2w'] = torch.from_numpy(inputs['T_c2w'])
+            output['T_w2c'] = torch.from_numpy(inputs['T_w2c'])
+            output['S_w2c'] = torch.from_numpy(inputs['S_w2c'])
         output['bev_masks'] = torch.ones(BEV_DIM * BEV_DIM).bool()
         output['bev_nav_masks'] = torch.zeros(BEV_DIM * BEV_DIM).bool()
         output['bev_nav_masks'][inputs['bev_cand_idxs']] = True
@@ -381,6 +411,10 @@ def sap_collate(inputs):
     # text batches
     batch['txt_lens'] = torch.LongTensor([len(x) for x in batch['txt_ids']])
     batch['txt_ids'] = pad_sequence(batch['txt_ids'], batch_first=True, padding_value=0)
+    batch['bev_path_idxs'] = pad_sequence(
+        [torch.as_tensor(x, dtype=torch.long) for x in batch['bev_path_idxs']],
+        batch_first=True, padding_value=-1,
+    )
 
     # trajectory batches: traj_cand_vpids, traj_vpids
     batch['traj_step_lens'] = [len(x) for x in batch['traj_view_img_fts']]
@@ -400,11 +434,12 @@ def sap_collate(inputs):
     batch['bev_nav_maskses'] = pad_tensors(sum(batch['bev_nav_maskses'], []))
     batch['bev_maskses'] = pad_tensors(sum(batch['bev_maskses'], []))
 
-    batch['rgbs'] = pad_tensors(batch['rgbs'])
-    batch['depths'] = pad_tensors(batch['depths'])
-    batch['T_c2w'] = pad_tensors(batch['T_c2w'])
-    batch['T_w2c'] = pad_tensors(batch['T_w2c'])
-    batch['S_w2c'] = pad_tensors(batch['S_w2c'])
+    if 'rgbs' in batch:
+        batch['rgbs'] = pad_tensors(batch['rgbs'])
+        batch['depths'] = pad_tensors(batch['depths'])
+        batch['T_c2w'] = pad_tensors(batch['T_c2w'])
+        batch['T_w2c'] = pad_tensors(batch['T_w2c'])
+        batch['S_w2c'] = pad_tensors(batch['S_w2c'])
     batch['bev_masks'] = pad_tensors(batch['bev_masks'])
     batch['bev_nav_masks'] = pad_tensors(batch['bev_nav_masks'])
     batch['bev_cand_idxs'] = pad_tensors(batch['bev_cand_idxs'])
@@ -501,11 +536,12 @@ class MapDataset(Dataset):
             masks[output['bev_cand_idxses'][ii]] = True
             output['bev_nav_maskses'].append(masks)
 
-        output['rgbs'] = torch.from_numpy(inputs['rgbs']).reshape(12, 14, 14, 768)
-        output['depths'] = torch.from_numpy(inputs['depths']).reshape(12, 1, 14, 14)
-        output['T_c2w'] = torch.from_numpy(inputs['T_c2w'])
-        output['T_w2c'] = torch.from_numpy(inputs['T_w2c'])
-        output['S_w2c'] = torch.from_numpy(inputs['S_w2c'])
+        if not reuse_last_bev():
+            output['rgbs'] = torch.from_numpy(inputs['rgbs']).reshape(12, 14, 14, 768)
+            output['depths'] = torch.from_numpy(inputs['depths']).reshape(12, 1, 14, 14)
+            output['T_c2w'] = torch.from_numpy(inputs['T_c2w'])
+            output['T_w2c'] = torch.from_numpy(inputs['T_w2c'])
+            output['S_w2c'] = torch.from_numpy(inputs['S_w2c'])
         output['bev_masks'] = torch.ones(BEV_DIM * BEV_DIM).bool()
         output['bev_nav_masks'] = torch.zeros(BEV_DIM * BEV_DIM).bool()
         output['bev_nav_masks'][inputs['bev_cand_idxs']] = True
@@ -525,6 +561,10 @@ def map_collate(inputs):
     # text batches
     batch['txt_lens'] = torch.LongTensor([len(x) for x in batch['txt_ids']])
     batch['txt_ids'] = pad_sequence(batch['txt_ids'], batch_first=True, padding_value=0)
+    batch['bev_path_idxs'] = pad_sequence(
+        [torch.as_tensor(x, dtype=torch.long) for x in batch['bev_path_idxs']],
+        batch_first=True, padding_value=-1,
+    )
 
     # trajectory batches: traj_cand_vpids, traj_vpids
     batch['traj_step_lens'] = [len(x) for x in batch['traj_view_img_fts']]
@@ -544,11 +584,12 @@ def map_collate(inputs):
     batch['bev_nav_maskses'] = pad_tensors(sum(batch['bev_nav_maskses'], []))
     batch['bev_maskses'] = pad_tensors(sum(batch['bev_maskses'], []))
 
-    batch['rgbs'] = pad_tensors(batch['rgbs'])
-    batch['depths'] = pad_tensors(batch['depths'])
-    batch['T_c2w'] = pad_tensors(batch['T_c2w'])
-    batch['T_w2c'] = pad_tensors(batch['T_w2c'])
-    batch['S_w2c'] = pad_tensors(batch['S_w2c'])
+    if 'rgbs' in batch:
+        batch['rgbs'] = pad_tensors(batch['rgbs'])
+        batch['depths'] = pad_tensors(batch['depths'])
+        batch['T_c2w'] = pad_tensors(batch['T_c2w'])
+        batch['T_w2c'] = pad_tensors(batch['T_w2c'])
+        batch['S_w2c'] = pad_tensors(batch['S_w2c'])
     batch['bev_masks'] = pad_tensors(batch['bev_masks'])
     batch['bev_nav_masks'] = pad_tensors(batch['bev_nav_masks'])
     batch['bev_cand_idxs'] = pad_tensors(batch['bev_cand_idxs'])

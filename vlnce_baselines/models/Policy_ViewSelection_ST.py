@@ -1,6 +1,7 @@
 from copy import deepcopy
 import numpy as np
 import time
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -30,9 +31,108 @@ from vlnce_baselines.models.policy import ILPolicy
 from scipy.ndimage import gaussian_filter
 from vlnce_baselines.waypoint_pred.TRM_net import BinaryDistPredictor_TRM
 from vlnce_baselines.waypoint_pred.utils import nms
+from vlnce_baselines.waypoint_pred.occupancy import (
+    build_safe_occupancy_mask,
+    fuse_occupancy_mask,
+    normalize_probability_rows,
+)
+from vlnce_baselines.waypoint_pred.augmentation_geometry import (
+    sector_samples_to_waypoint_bins,
+)
 from vlnce_baselines.models.utils import (
     angle_feature_with_ele, dir_angle_feature_with_ele, angle_feature_torch, length2mask)
 import math
+
+
+def _gah_waypoint_mode():
+    mode = os.environ.get('ST_GAH_WAYPOINT_MODE', 'additive').strip().lower()
+    if mode not in ('additive', 'legacy_softmax', 'normalized_mix',
+                    'bounded_prior', 'agreement_gate'):
+        raise ValueError(
+            'ST_GAH_WAYPOINT_MODE must be additive, legacy_softmax, '
+            'normalized_mix, bounded_prior, or agreement_gate'
+        )
+    return mode
+
+
+def _fuse_gah_waypoint_maps(value_map, knowledge_map, weight, mode):
+    if mode == 'legacy_softmax':
+        # Match the original author implementation exactly.
+        return weight*value_map + (1.-weight)*knowledge_map
+    if mode == 'normalized_mix':
+        # Align the two heatmaps' mass before mixing them. The original GAH
+        # path map peaks near 10, while the waypoint prior sums to one.
+        alpha = float(weight)
+        if not 0.0 <= alpha <= 1.0:
+            raise ValueError('normalized_mix requires GAH_WEIGHT in [0, 1]')
+        prior = knowledge_map.clamp_min(0)
+        prior = prior / prior.sum(dim=(1, 2), keepdim=True).clamp_min(1e-12)
+        guidance = value_map.clamp_min(0)
+        guidance_mass = guidance.sum(dim=(1, 2), keepdim=True)
+        guidance = torch.where(
+            guidance_mass > 0,
+            guidance / guidance_mass.clamp_min(1e-12),
+            prior,
+        )
+        return (1.0 - alpha)*prior + alpha*guidance
+    if mode == 'bounded_prior':
+        # GAH can boost an already plausible waypoint by at most 1 + strength.
+        # Its raw scale therefore cannot suppress the visual/depth prior.
+        strength = float(weight)
+        if not 0.0 <= strength < float('inf'):
+            raise ValueError('bounded_prior requires finite GAH_WEIGHT >= 0')
+        guidance = value_map.clamp_min(0)
+        guidance = guidance / guidance.amax(
+            dim=(1, 2), keepdim=True
+        ).clamp_min(1e-12)
+        return knowledge_map.clamp_min(0) * (1.0 + strength*guidance)
+    if mode == 'agreement_gate':
+        # The GAH top-three map has fixed-height Gaussian peaks, so its
+        # amplitude is not a confidence score. Only boost cells when GAH
+        # concentrates on places the visual/depth predictor also considers
+        # plausible. Uniform visual priors carry no agreement evidence.
+        strength = float(weight)
+        threshold = float(os.environ.get('ST_GAH_AGREEMENT_MIN', '0.5'))
+        if not 0.0 <= strength < float('inf'):
+            raise ValueError('agreement_gate requires finite GAH_WEIGHT >= 0')
+        if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+            raise ValueError('ST_GAH_AGREEMENT_MIN must be finite and in [0, 1]')
+        prior = torch.where(torch.isfinite(knowledge_map), knowledge_map,
+                            torch.zeros_like(knowledge_map)).clamp_min(0)
+        guidance = torch.where(torch.isfinite(value_map), value_map,
+                               torch.zeros_like(value_map)).clamp_min(0)
+        prior_mass = prior.sum(dim=(1, 2), keepdim=True)
+        uniform = torch.full_like(prior, 1.0 / (prior.shape[1]*prior.shape[2]))
+        prior = torch.where(prior_mass > 1e-12,
+                            prior / prior_mass.clamp_min(1e-12), uniform)
+        guidance_mass = guidance.sum(dim=(1, 2), keepdim=True)
+        guidance_probability = guidance / guidance_mass.clamp_min(1e-12)
+        uniform_score = 1.0 / (prior.shape[1]*prior.shape[2])
+        expected_prior = (prior*guidance_probability).sum(
+            dim=(1, 2), keepdim=True)
+        peak_prior = prior.amax(dim=(1, 2), keepdim=True)
+        agreement = ((expected_prior - uniform_score) /
+                     (peak_prior - uniform_score).clamp_min(1e-12)).clamp(0, 1)
+        enabled = ((guidance_mass > 0) &
+                   (peak_prior > uniform_score + 1e-12) &
+                   (agreement >= threshold)).to(prior.dtype)
+        peak_guidance = guidance.amax(dim=(1, 2), keepdim=True)
+        bounded_guidance = guidance / peak_guidance.clamp_min(1e-12)
+        return prior * (1.0 + strength*enabled*bounded_guidance)
+    return knowledge_map + weight * value_map
+
+
+def _normalize_gah_waypoint_map(value_map, mode):
+    if mode == 'legacy_softmax':
+        batch_size, num_angles, num_classes = value_map.shape
+        return torch.softmax(
+            value_map.reshape(batch_size, num_angles*num_classes), dim=1
+        ).reshape(batch_size, num_angles, num_classes)
+    batch_x_norm = value_map.clamp_min(0)
+    return batch_x_norm / batch_x_norm.sum(
+        dim=(1, 2), keepdim=True
+    ).clamp_min(1e-12)
+
 
 @baseline_registry.register_policy
 class PolicyViewSelectionST(ILPolicy):
@@ -286,13 +386,20 @@ class BEV(Net):
                     way_heats_act = probs_c.sample().detach()
                     sample_angle_idxes = []
                     sample_distance_idxes = []
-                    for k, way_act in enumerate(way_heats_act):
-                        if img_idxes[k] != 0:
-                            angle_pointer = (img_idxes[k] - 1) * 10 + 5
-                        else:
-                            angle_pointer = 0
-                        sample_angle_idxes.append(way_act//12+angle_pointer)
-                        sample_distance_idxes.append(way_act%12)
+                    if os.environ.get('ST_FIX_WAYPOINT_AUG', '0') == '1':
+                        sampled_angles, sampled_distances = sector_samples_to_waypoint_bins(
+                            img_idxes, way_heats_act,
+                        )
+                        sample_angle_idxes = sampled_angles.cpu().tolist()
+                        sample_distance_idxes = sampled_distances.cpu().tolist()
+                    else:
+                        for k, way_act in enumerate(way_heats_act):
+                            if img_idxes[k] != 0:
+                                angle_pointer = (img_idxes[k] - 1) * 10 + 5
+                            else:
+                                angle_pointer = 0
+                            sample_angle_idxes.append(way_act//12+angle_pointer)
+                            sample_distance_idxes.append(way_act%12)
                     batch_sample_angle_idxes.append(sample_angle_idxes)
                     batch_sample_distance_idxes.append(sample_distance_idxes)
             
@@ -383,7 +490,12 @@ class BEV(Net):
 
             ''' waypoint prediction ----------------------------- '''
             #waypoint_heatmap_logits = waypoint_predictor(rgb_embeds, depth_embeds)
-            value_map = weight*value_map + (1.-weight)*knowledge_map
+            # The waypoint map is already a probability distribution. GAH is
+            # a small additive guidance term, as in P + delta * H.
+            gah_waypoint_mode = _gah_waypoint_mode()
+            value_map = _fuse_gah_waypoint_maps(
+                value_map, knowledge_map, weight, gah_waypoint_mode
+            )
             # reverse the order of images back to counter-clockwise
             rgb_embeds_reshape = rgb_embeds.reshape(batch_size, NUM_IMGS, 512, 1, 1)
             rgb_feats = torch.cat(
@@ -400,10 +512,22 @@ class BEV(Net):
             depth_grid_feats = depth_grid_embeds.reshape(batch_size, NUM_IMGS, 196, 1)
 
             # from heatmap to points
-            batch_x_norm = torch.softmax(
-                value_map.reshape(batch_size, NUM_ANGLES*NUM_CLASSES), dim=1
+            batch_x_norm = _normalize_gah_waypoint_map(
+                value_map, gah_waypoint_mode
             )
-            batch_x_norm = batch_x_norm.reshape(batch_size, NUM_ANGLES, NUM_CLASSES)
+            if os.environ.get('ST_OCC_WAYPOINT', '0') == '1':
+                sensor_keys = ['st_occ_{}'.format(index) for index in range(4)]
+                missing = [key for key in sensor_keys if key not in observations]
+                if missing:
+                    raise KeyError('Occupancy depth observations missing: {}'.format(missing))
+                safe_mask = build_safe_occupancy_mask(
+                    [observations[key] for key in sensor_keys],
+                )
+                batch_x_norm = fuse_occupancy_mask(
+                    batch_x_norm,
+                    safe_mask,
+                    delta=float(os.environ.get('ST_OCC_DELTA', '1e-5')),
+                )
             batch_x_norm_wrap = torch.cat((
                 batch_x_norm[:,-1:,:], 
                 batch_x_norm, 
@@ -422,8 +546,8 @@ class BEV(Net):
                 # parts of heatmap for sampling (fix offset first)
                 HEATMAP_OFFSET = 5
                 batch_way_heats_regional = torch.cat(
-                    (value_map[:,-HEATMAP_OFFSET:,:], 
-                    value_map[:,:-HEATMAP_OFFSET,:],
+                    (batch_x_norm[:,-HEATMAP_OFFSET:,:], 
+                    batch_x_norm[:,:-HEATMAP_OFFSET,:],
                 ), dim=1)
                 batch_way_heats_regional = batch_way_heats_regional.reshape(batch_size, 12, 10, 12)
                 batch_sample_angle_idxes = []
@@ -439,18 +563,25 @@ class BEV(Net):
                     # way_feats_regional = way_feats[j][img_idxes]
                     # heatmap regions for sampling
                     way_heats_regional = batch_way_heats_regional[j][img_idxes].view(img_idxes.size, -1)
-                    way_heats_probs = F.softmax(way_heats_regional, 1)
+                    way_heats_probs = normalize_probability_rows(way_heats_regional)
                     probs_c = torch.distributions.Categorical(way_heats_probs)
                     way_heats_act = probs_c.sample().detach()
                     sample_angle_idxes = []
                     sample_distance_idxes = []
-                    for k, way_act in enumerate(way_heats_act):
-                        if img_idxes[k] != 0:
-                            angle_pointer = (img_idxes[k] - 1) * 10 + 5
-                        else:
-                            angle_pointer = 0
-                        sample_angle_idxes.append(way_act//12+angle_pointer)
-                        sample_distance_idxes.append(way_act%12)
+                    if os.environ.get('ST_FIX_WAYPOINT_AUG', '0') == '1':
+                        sampled_angles, sampled_distances = sector_samples_to_waypoint_bins(
+                            img_idxes, way_heats_act,
+                        )
+                        sample_angle_idxes = sampled_angles.cpu().tolist()
+                        sample_distance_idxes = sampled_distances.cpu().tolist()
+                    else:
+                        for k, way_act in enumerate(way_heats_act):
+                            if img_idxes[k] != 0:
+                                angle_pointer = (img_idxes[k] - 1) * 10 + 5
+                            else:
+                                angle_pointer = 0
+                            sample_angle_idxes.append(way_act//12+angle_pointer)
+                            sample_distance_idxes.append(way_act%12)
                     batch_sample_angle_idxes.append(sample_angle_idxes)
                     batch_sample_distance_idxes.append(sample_distance_idxes)
             

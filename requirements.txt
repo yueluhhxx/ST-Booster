@@ -1,0 +1,33 @@
+# Tested with Python 3.8, CUDA 11.7 and the versions below.
+# habitat-sim 0.1.7 and habitat-lab 0.1.7 must be installed separately (see README).
+torch==2.0.1
+torch-scatter==2.1.2  # wheel index: https://data.pyg.org/whl/torch-2.0.1+cu117.html
+torchvision==0.15.2
+transformers==4.42.4
+tokenizers==0.19.1
+numpy==1.23.5
+scipy==1.10.1
+networkx==3.1
+scikit-image==0.21.0
+opencv-python==4.8.1.78
+matplotlib==3.7.4
+seaborn==0.13.2
+gym==0.17.3
+yacs==0.1.8
+lmdb==1.4.1
+msgpack==1.0.7
+msgpack-numpy==0.4.8
+jsonlines==4.0.0
+fastdtw==0.3.4
+dtw==1.4.0
+numpy-quaternion==2022.4.3
+tensorflow==2.13.0
+tensorboard==2.13.0
+h5py==3.10.0
+timm==0.6.13
+ftfy==6.2.0
+regex==2023.10.3
+tqdm
+# offline pretraining only
+easydict==1.13
+tensorboardX==2.6.2.2

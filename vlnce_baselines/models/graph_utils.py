@@ -159,6 +159,7 @@ class GraphMap(object):
         self.ghost_aug = ghost_aug  # 0 ~ 1, noise level
         self.loc_noise = loc_noise
         self.node_pc = {}           # viewpoint: (pc, pc_mask, pc_feat)
+        self.node_bev_embeds = {}   # viewpoint: fused panorama and local BEV feature
 
         self.shortest_path = None
         self.shortest_dist = None
@@ -192,6 +193,7 @@ class GraphMap(object):
         self.ghost_mean_pos.pop(vp)
         self.ghost_embeds.pop(vp)
         self.ghost_fronts.pop(vp)
+        self.node_bev_embeds.pop(vp, None)
         if self.has_real_pos:
             self.ghost_real_pos.pop(vp)
     
@@ -280,6 +282,29 @@ class GraphMap(object):
         else:
             return self.ghost_embeds[vp][0] / self.ghost_embeds[vp][1]
 
+    def update_graph_embeds(self, vp, embeds):
+        """Store MGAF's fused feature for a visited or frontier node."""
+        self.node_bev_embeds[vp] = embeds
+
+    def get_node_bev_embeds(self, vp):
+        return self.node_bev_embeds.get(vp, self.get_node_embeds(vp))
+
+    def get_path(self, cur_pos, cur_ori):
+        """Return visited nodes and their positions in the current local grid.
+
+        Order matches the step IDs used by the global map encoder.
+        """
+        path_vps = sorted(self.node_stepId, key=self.node_stepId.get)
+        base_heading = heading_from_quaternion(cur_ori)
+        relpos = []
+        for vp in path_vps:
+            heading, _, distance = calculate_vp_rel_pos_fts(
+                cur_pos, self.node_pos[vp], base_heading, 0,
+                to_clock=True, return_xz_dist=True,
+            )
+            relpos.append((heading, distance))
+        return path_vps, np.asarray(relpos, dtype=np.float32).reshape(-1, 2)
+
     def get_pos_fts(self, cur_vp, cur_pos, cur_ori, gmap_vp_ids):
         # dim=7 (sin(heading), cos(heading), sin(elevation), cos(elevation),
         #  line_dist, shortest_dist, shortest_step)
@@ -360,6 +385,8 @@ class GraphMap(object):
                 )
                 cands_relpos.append(np.array([rel_heading, rel_dist], dtype=np.float32))
 
+        node_count = len(cands_vp) - 1
+
         # for ghost node
         for vp, vp_pos in self.ghost_aug_pos.items():
             if cur_vp in self.ghost_fronts[vp]:
@@ -369,4 +396,5 @@ class GraphMap(object):
                 )
                 cands_relpos.append(np.array([rel_heading, rel_dist], dtype=np.float32))
         
-        return cands_vp, np.array(cands_relpos)
+        ghost_count = len(cands_vp) - 1 - node_count
+        return cands_vp, np.array(cands_relpos), (node_count, ghost_count)

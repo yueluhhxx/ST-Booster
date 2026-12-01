@@ -1,6 +1,9 @@
 import gc
 import os
 import sys
+import subprocess
+import glob
+import datetime
 import random
 import warnings
 from collections import defaultdict
@@ -36,6 +39,14 @@ from vlnce_baselines.common.aux_losses import AuxLosses
 from vlnce_baselines.common.base_il_trainer import BaseVLNCETrainer
 from vlnce_baselines.common.env_utils import construct_envs, construct_envs_for_rl, is_slurm_batch_job
 from vlnce_baselines.common.utils import extract_instruction_tokens
+from vlnce_baselines.common.motion_reselection import ranked_ghost_attempts, commit_attempts
+from vlnce_baselines.common.manual_grad_sync import (
+    ModuleForwardWrapper, average_gradients_after_backward,
+)
+from vlnce_baselines.common.teacher_geodesic_cache import RolloutGeodesicCache
+from vlnce_baselines.common.stop_policy import (
+    choose_stop_node, should_early_stop, stop_score,
+)
 from vlnce_baselines.models.graph_utils import GraphMap, MAX_DIST
 from vlnce_baselines.utils import reduce_loss
 import matplotlib.pyplot as plt
@@ -60,10 +71,9 @@ from torch.cuda.amp import autocast, GradScaler
 from vlnce_baselines.common.ops import pad_tensors_wgrad, gen_seq_masks
 from torch.nn.utils.rnn import pad_sequence
 from vlnce_baselines.models.st_utils import transfrom3D, bevpos_polar, PointCloud
-from vlnce_baselines.models.graph_utils import my_heading_from_quaternion
+from vlnce_baselines.models.graph_utils import heading_from_quaternion as my_heading_from_quaternion
 from habitat_extensions.utils import generate_video, heading_from_quaternion
 from vlnce_baselines.config.default import get_config
-from vlnce_baselines.config.modifiers import add_2d_laser_to_config
 
 import re
 
@@ -158,6 +168,50 @@ def count_instruction_length(instruction):
     # 直接返回指令的长度
     return len(instruction.split())
 
+def _quat_with_heading_offset(ori, offset):
+    """Yaw-only quaternion (x, y, z, w) whose heading is ``heading(ori) + offset``."""
+    heading = my_heading_from_quaternion(ori) + offset
+    return np.array([0.0, math.sin(heading / 2.0), 0.0, math.cos(heading / 2.0)])
+
+
+def _path_cost_upper(start_pos, waypoint_positions, forward_step=0.25):
+    """Upper bound on low-level actions needed to follow a planned path.
+
+    Each leg costs at most 12 turn actions (180 degrees at 15 degrees per
+    action) plus floor(distance / step) forward actions; two extra actions
+    per leg absorb odometry drift between planned and executed positions.
+    Only the agent's own map geometry is used.
+    """
+    cost = 0
+    prev = np.asarray(start_pos, dtype=np.float64)
+    for pos in waypoint_positions:
+        pos = np.asarray(pos, dtype=np.float64)
+        dist = float(np.linalg.norm(pos[[0, 2]] - prev[[0, 2]]))
+        cost += 12 + int(dist // forward_step) + 2
+        prev = pos
+    return cost
+
+
+def _combine_log_probs(log_probs, weights, mode):
+    """Combine per-model action log-probabilities over one shared action set.
+
+    ``logit`` is a weighted geometric mean (average of log-probabilities);
+    ``prob`` is a weighted arithmetic mean of probabilities.  Structurally
+    masked actions are ``-inf`` for every model and stay ``-inf``.
+    """
+    if len(log_probs) == 1:
+        return log_probs[0]
+    if mode == 'logit':
+        combined = log_probs[0] * weights[0]
+        for log_prob, weight in zip(log_probs[1:], weights[1:]):
+            combined = combined + log_prob * weight
+        return combined
+    stacked = torch.stack([
+        log_prob + math.log(weight) for log_prob, weight in zip(log_probs, weights)
+    ])
+    return torch.logsumexp(stacked, dim=0)
+
+
 def pad_tensors(tensors, lens=None, pad=0):
     """B x [T, ...]"""
     if lens is None:
@@ -190,21 +244,150 @@ class RLTrainer(BaseVLNCETrainer):
             if self.config.EVAL.SAVE_RESULTS:
                 self._make_results_dir()
 
+    def get_ckpt_id(self, ckpt_path):
+        match = re.search(r"iter(\d+)", os.path.basename(ckpt_path))
+        return max(0, int(match.group(1)) // self.config.IL.log_every - 1) if match else 0
+
     def save_checkpoint(self, iteration: int):
-        torch.save(
-            obj={
+        """Validate a transient candidate and retain only the best model.
+
+        Validation is isolated in a second process so the live training policy,
+        optimizer, and simulator state remain intact. The candidate is removed
+        after comparison. The persistent checkpoint contains weights only.
+        """
+        validation_split = os.environ.get("ST_EVAL_SPLIT", "val_unseen").strip()
+        if validation_split not in ("val_seen", "val_unseen"):
+            raise ValueError("ST_EVAL_SPLIT must be val_seen or val_unseen")
+        strategy_env_keys = (
+            "ST_GAH_WAYPOINT_MODE", "ST_GAH_AGREEMENT_MIN",
+            "ST_GAH_CORRECT_POLAR", "ST_GAH_PEAK_MODE",
+            "ST_OCC_WAYPOINT", "ST_OCC_EVAL_ONLY", "ST_OCC_DELTA",
+            "ST_STOP_SCORE_MODE", "ST_STOP_RETURN_PENALTY",
+            "ST_EARLY_STOP_MARGIN", "ST_EARLY_STOP_MIN_STEPS",
+            "ST_EARLY_STOP_PEAK", "ST_EARLY_STOP_PATIENCE",
+            "ST_EARLY_STOP_DROP", "ST_MOTION_RESELECT",
+        )
+        selection_strategy = {
+            "env": {key: os.environ.get(key) for key in strategy_env_keys},
+            "gah_weight": float(self.config.MODEL.GAH_WEIGHT),
+            "pretrained_path": self.config.MODEL.pretrained_path,
+            "value_pretrained_path": self.config.MODEL.value_pretrained_path,
+            "episodes": self.eval_episodes,
+            "evaluation_back_algo": "control",
+            "training_sync_mode": (
+                "manual" if self.manual_gradient_sync else "ddp"
+            ),
+        }
+        ckpt_dir = self.config.CHECKPOINT_FOLDER
+        os.makedirs(ckpt_dir, exist_ok=True)
+        candidate = os.path.join(ckpt_dir, f"ckpt.iter{iteration}.pth")
+        best = os.path.join(ckpt_dir, "best.pth")
+        meta_path = os.path.join(ckpt_dir, "best_meta.json")
+        if os.path.isfile(meta_path):
+            with open(meta_path) as handle:
+                prior_meta = json.load(handle)
+            prior_split = prior_meta.get("selection_split", "val_unseen")
+            if prior_split != validation_split:
+                raise ValueError(
+                    f"Existing best checkpoint used {prior_split}; "
+                    f"use a new experiment name for {validation_split}"
+                )
+            prior_strategy = prior_meta.get("selection_strategy")
+            if prior_strategy is not None and prior_strategy != selection_strategy:
+                raise ValueError(
+                    "Existing best checkpoint used a different evaluation "
+                    "strategy; use a new experiment name"
+                )
+            if prior_strategy is None and (
+                any(value is not None for value in selection_strategy["env"].values())
+                or selection_strategy["gah_weight"] != 1e-5
+                or selection_strategy["episodes"] != prior_meta.get("episodes")
+            ):
+                raise ValueError(
+                    "Existing best checkpoint predates strategy tracking; "
+                    "use a new experiment name for this evaluation strategy"
+                )
+        torch.save({
+            "state_dict": self.policy.state_dict(),
+            "config": self.config,
+            "iteration": iteration,
+        }, candidate)
+
+        eval_name = f"{os.path.basename(ckpt_dir)}_eval_{iteration}"
+        eval_log_path = os.path.join(ckpt_dir, "validation.log")
+        cmd = [
+            sys.executable, "-u", "run.py", "--exp_name", eval_name,
+            "--run-type", "eval", "--exp-config", "run_r2r/stbooster_r2rce.yaml",
+            "SIMULATOR_GPU_IDS", "[0]", "TORCH_GPU_IDS", "[0]",
+            "GPU_NUMBERS", "1", "NUM_ENVIRONMENTS", "1",
+            "VIDEO_OPTION", "[]", "EVAL.EPISODE_COUNT", str(self.eval_episodes),
+            "EVAL.SPLIT", validation_split,
+            "IL.back_algo", "control",
+            "EVAL.CKPT_PATH_DIR", candidate, "MODEL.USE_GAH", "True",
+            "MODEL.GAH_WEIGHT", str(self.config.MODEL.GAH_WEIGHT),
+            "MODEL.pretrained_path", self.config.MODEL.pretrained_path,
+            "MODEL.value_pretrained_path", self.config.MODEL.value_pretrained_path,
+        ]
+        with open(eval_log_path, "a") as log_file:
+            log_file.write(f"\nVALIDATING STEP {iteration}: {' '.join(cmd)}\n")
+            log_file.flush()
+            eval_env = None
+            if os.environ.get("ST_OCC_EVAL_ONLY", "0") == "1":
+                # Keep the extra depth renders out of online training while
+                # enabling the same observation-only mask during validation.
+                eval_env = os.environ.copy()
+                eval_env["ST_OCC_WAYPOINT"] = "1"
+            result = subprocess.run(cmd, stdout=log_file, stderr=subprocess.STDOUT,
+                                    cwd=os.getcwd(), check=False, env=eval_env)
+        if result.returncode != 0:
+            os.unlink(candidate)
+            raise RuntimeError(f"Validation failed at step {iteration}; see {eval_log_path}")
+
+        results_dir = os.path.join(self.config.RESULTS_DIR.rsplit(os.sep, 1)[0], eval_name)
+        stats = glob.glob(os.path.join(results_dir, f"stats_ckpt_*_{validation_split}.json"))
+        if len(stats) != 1:
+            os.unlink(candidate)
+            raise RuntimeError(f"Expected one {validation_split} metrics file in {results_dir}, got {stats}")
+        with open(stats[0]) as handle:
+            metrics = json.load(handle)
+        score = (float(metrics["success"]), float(metrics["spl"]))
+        if os.path.isfile(meta_path):
+            with open(meta_path) as handle:
+                prior = json.load(handle)
+            best_score = (float(prior["success"]), float(prior["spl"]))
+        else:
+            best_score = (-1.0, -1.0)
+
+        if score > best_score:
+            # The validation candidate stays light; only a selected best
+            # carries optimizer and AMP state for interruption recovery.
+            best_tmp = best + ".tmp"
+            torch.save({
                 "state_dict": self.policy.state_dict(),
                 "config": self.config,
                 "optim_state": self.optimizer.state_dict(),
+                "scaler_state": self.scaler.state_dict(),
                 "iteration": iteration,
-            },
-            f=os.path.join(self.config.CHECKPOINT_FOLDER, f"ckpt.iter{iteration}.pth"),
-        )
+            }, best_tmp)
+            os.replace(best_tmp, best)
+            os.unlink(candidate)
+            meta = {"iteration": iteration, "success": score[0],
+                    "spl": score[1], "episodes": self.eval_episodes,
+                    "selection_split": validation_split,
+                    "selection_strategy": selection_strategy,
+                    "checkpoint": best, "metrics": metrics}
+            tmp_meta = meta_path + ".tmp"
+            with open(tmp_meta, "w") as handle:
+                json.dump(meta, handle, indent=2)
+            os.replace(tmp_meta, meta_path)
+            logger.info(f"New best checkpoint at {iteration}: SR={score[0]:.4f}, SPL={score[1]:.4f}")
+        else:
+            os.unlink(candidate)
+            logger.info(f"Checkpoint unchanged at {iteration}: SR={score[0]:.4f}, SPL={score[1]:.4f}")
 
     def _set_config(self):
         self.split = self.config.TASK_CONFIG.DATASET.SPLIT
         self.config.defrost()
-        self.config = add_2d_laser_to_config(self.config)
         self.config.defrost() 
         self.config.TASK_CONFIG.TASK.NDTW.SPLIT = self.split
         self.config.TASK_CONFIG.TASK.SDTW.SPLIT = self.split
@@ -270,7 +453,8 @@ class RLTrainer(BaseVLNCETrainer):
         self.batch_size = self.config.IL.batch_size
         torch.cuda.set_device(self.device)
         if self.world_size > 1:
-            distr.init_process_group(backend='nccl', init_method='env://')
+            distr.init_process_group(backend='nccl', init_method='env://',
+                                     timeout=datetime.timedelta(hours=6))
             self.device = self.config.TORCH_GPU_IDS[self.local_rank]
             self.config.defrost()
             self.config.TORCH_GPU_ID = self.config.TORCH_GPU_IDS[self.local_rank]
@@ -323,7 +507,7 @@ class RLTrainer(BaseVLNCETrainer):
                                     z_clip_threshold=0.5,
                                     device=self.device)
 
-        self.bev_pos = bevpos_polar(self.bev_dim, self.bev_res).to(self.device)
+        self.bev_pos = bevpos_polar(self.bev_dim).to(self.device)
         self.bev_pos = self.bev_pos[None,:,:,:] # 1 x 11 x 11 x 3
 
     def _initialize_policy(
@@ -353,11 +537,25 @@ class RLTrainer(BaseVLNCETrainer):
         self.num_recurrent_layers = self.policy.net.num_recurrent_layers
         self._build_projector()
 
+        self.manual_gradient_sync = (
+            self.config.GPU_NUMBERS > 1
+            and os.environ.get('ST_DDP_MANUAL_SYNC', '0') == '1'
+        )
         if self.config.GPU_NUMBERS > 1:
             print('Using', self.config.GPU_NUMBERS,'GPU!')
-            # find_unused_parameters=False fix ddp bug
-            self.policy.net = DDP(self.policy.net.to(self.device), device_ids=[self.device],
-                output_device=self.device, find_unused_parameters=False, broadcast_buffers=False)
+            if self.manual_gradient_sync:
+                # The network is called in several modes and for a variable
+                # number of steps before a single backward.  Synchronizing
+                # gradients once afterwards avoids DDP's repeated-ready hook
+                # while retaining net.module.* checkpoint keys.
+                self.policy.net = ModuleForwardWrapper(self.policy.net.to(self.device))
+            else:
+                static_graph = os.environ.get('ST_DDP_STATIC_GRAPH', '0') == '1'
+                self.policy.net = DDP(self.policy.net.to(self.device), device_ids=[self.device],
+                    output_device=self.device,
+                    find_unused_parameters=not static_graph,
+                    static_graph=static_graph,
+                    broadcast_buffers=False)
         self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=self.config.IL.lr)
         self.use_GAH = self.config.MODEL.USE_GAH
         self.GAH_weight = self.config.MODEL.GAH_WEIGHT
@@ -365,9 +563,9 @@ class RLTrainer(BaseVLNCETrainer):
         self.use_global_noise = self.config.MODEL.USE_GLOBAL_NOISE
         self.global_random_noise = self.config.MODEL.GLOBAL_RANDOM_NOISE
         self.random_noise = self.config.MODEL.RANDOM_NOISE
-        self.random_ratio = self.config.RANDOM_RATIO
+        self.random_ratio = getattr(self.config, "RANDOM_RATIO", 0.0)
         if self.use_GAH:
-            from vlnce_baselines.models.Value_map_model import Valuemap
+            from vlnce_baselines.models.GAH_model import Valuemap
             value_pretrained_path = self.config.MODEL.value_pretrained_path
             value_config = get_config('run_r2r/value_map.yaml')
             value_config.defrost()
@@ -386,6 +584,7 @@ class RLTrainer(BaseVLNCETrainer):
             self.valuemap_predictor.to(self.device)
             for param in self.valuemap_predictor.parameters():
                 param.requires_grad_(False)
+            self.valuemap_predictor.eval()
             logger.info(f"Loaded VALUE_MAP pre-teained weights from checkpoint: {value_config.MODEL.pretrained_path}")
             logger.info(f"VALUE_MAP weight: {self.GAH_weight}")
             logger.info(f"VALUE_MAP size: {value_config.MODEL.MAP_DIM, value_config.MODEL.MAP_RES}")
@@ -409,10 +608,82 @@ class RLTrainer(BaseVLNCETrainer):
                     device_ids=[self.device], output_device=self.device)
             else:
                 self.policy.load_state_dict(ckpt_dict["state_dict"], strict=False)
-            if config.IL.is_requeue:
+            if config.IL.load_from_ckpt and "optim_state" in ckpt_dict:
                 self.optimizer.load_state_dict(ckpt_dict["optim_state"])
+                self.resume_scaler_state = ckpt_dict.get("scaler_state")
             logger.info(f"Loaded weights from checkpoint: {ckpt_path}, iteration: {start_iter}")
-			
+
+        # ---- evaluation-time ensemble (eval/infer only) -------------------
+        # Extra navigation checkpoints share the frozen RGB/depth encoders and
+        # the waypoint candidates with the primary policy; only their
+        # ``vln_bert`` weights differ.  Each member keeps its own topological
+        # map embeddings and contributes action log-probabilities.
+        self.ens_policies = []
+        self.ens_names = []
+        ens_text = os.environ.get('ST_ENSEMBLE_CKPTS', '').strip()
+        if load_from_ckpt and ens_text:
+            primary_state = self.policy.state_dict()
+            for member_path in [p for p in ens_text.split(',') if p.strip()]:
+                member_path = member_path.strip()
+                member = policy.from_config(
+                    config=config,
+                    observation_space=observation_space,
+                    action_space=action_space,
+                )
+                member_state = torch.load(member_path, map_location='cpu')['state_dict']
+                member_state = {
+                    (k.replace('net.module.', 'net.', 1) if k.startswith('net.module.') else k): v
+                    for k, v in member_state.items()
+                }
+                for key, value in member_state.items():
+                    if '.rgb_encoder.' in key or '.depth_encoder.' in key:
+                        ref_key = key.replace('net.', 'net.module.', 1)
+                        ref = primary_state.get(ref_key, primary_state.get(key))
+                        if ref is None or not torch.equal(ref.cpu(), value):
+                            raise RuntimeError(
+                                'Ensemble member has a different frozen encoder: '
+                                f'{member_path} {key}'
+                            )
+                missing, unexpected = member.load_state_dict(member_state, strict=False)
+                if missing or unexpected:
+                    raise RuntimeError(
+                        f'Ensemble member key mismatch for {member_path}: '
+                        f'missing={missing[:5]} unexpected={unexpected[:5]}'
+                    )
+                member.net.rgb_encoder = None
+                member.net.depth_encoder = None
+                member.to(self.device)
+                member.eval()
+                for param in member.parameters():
+                    param.requires_grad_(False)
+                self.ens_policies.append(member)
+                self.ens_names.append(member_path)
+                logger.info(f"Loaded ensemble member: {member_path}")
+            del primary_state
+        weight_text = os.environ.get('ST_ENSEMBLE_WEIGHTS', '').strip()
+        if weight_text:
+            self.ens_weights = [float(x) for x in weight_text.split(',')]
+        else:
+            self.ens_weights = [1.0] * (1 + len(self.ens_policies))
+        if len(self.ens_weights) != 1 + len(self.ens_policies) or any(
+            (not math.isfinite(w)) or w <= 0 for w in self.ens_weights
+        ):
+            raise ValueError('ST_ENSEMBLE_WEIGHTS needs one positive weight per model (primary first)')
+        total_weight = sum(self.ens_weights)
+        self.ens_weights = [w / total_weight for w in self.ens_weights]
+        self.ens_mode = os.environ.get('ST_ENSEMBLE_MODE', 'logit').strip()
+        if self.ens_mode not in ('logit', 'prob'):
+            raise ValueError('ST_ENSEMBLE_MODE must be logit or prob')
+        # Virtual-heading test-time augmentation: the same observation and
+        # graph are re-expressed in ego frames rotated by these offsets.
+        tta_text = os.environ.get('ST_ROT_TTA_DEG', '').strip()
+        self.tta_offsets = [math.radians(float(x)) for x in tta_text.split(',') if x.strip()] if tta_text else []
+        self.tta_offsets = [x for x in self.tta_offsets if abs(x) > 1e-9] + [0.0]
+        logger.info(
+            f"Eval ensemble: members={len(self.ens_policies)} weights={self.ens_weights} "
+            f"mode={self.ens_mode} tta_offsets_deg={[round(math.degrees(x), 1) for x in self.tta_offsets]}"
+        )
+
         params = sum(param.numel() for param in self.policy.parameters())
         params_t = sum(
             p.numel() for p in self.policy.parameters() if p.requires_grad
@@ -465,10 +736,19 @@ class RLTrainer(BaseVLNCETrainer):
                     teacher_actions.append(-100)
                 elif self.config.IL.expert_policy == 'spl':
                     ghost_vp_pos = [(vp, random.choice(pos)) for vp, pos in gmap.ghost_real_pos.items()]
-                    ghost_dis_to_goal = [
-                        self.envs.call_at(i, "point_dist_to_goal", {"pos": p[1]})
-                        for p in ghost_vp_pos
-                    ]
+                    teacher_cache = getattr(self, "_teacher_geodesic_cache", None)
+                    if teacher_cache is None:
+                        ghost_dis_to_goal = [
+                            self.envs.call_at(i, "point_dist_to_goal", {"pos": p[1]})
+                            for p in ghost_vp_pos
+                        ]
+                    else:
+                        ghost_dis_to_goal = teacher_cache.distances(
+                            i, (p[1] for p in ghost_vp_pos),
+                            lambda position: self.envs.call_at(
+                                i, "point_dist_to_goal", {"pos": position}
+                            ),
+                        )
                     target_ghost_vp = ghost_vp_pos[np.argmin(ghost_dis_to_goal)][0]
                     teacher_actions.append(gmap_vp_ids.index(target_ghost_vp))
                 elif self.config.IL.expert_policy == 'ndtw':
@@ -489,7 +769,7 @@ class RLTrainer(BaseVLNCETrainer):
 
         for i in range(self.envs.num_envs):
             rgb_fts, dep_fts, loc_fts , nav_types = [], [], [], []
-            cand_idxes = np.zeros(12, dtype=np.bool)
+            cand_idxes = np.zeros(12, dtype=np.bool_)
             cand_idxes[obs['cand_img_idxes'][i]] = True
             # cand
             rgb_fts.append(obs['cand_rgb'][i])
@@ -597,7 +877,7 @@ class RLTrainer(BaseVLNCETrainer):
         cands_xy[cands_xy<0] = 0
         cands_xy[cands_xy>=self.bev_dim] = self.bev_dim-1
         
-        return cands_xy.astype(np.int)
+        return cands_xy.astype(np.int64)
 
     def _discretize_detail_polar_relpos(self, cands_relpos):
         cx = cy = int((self.bev_dim*self.bev_detail_dim-1) // 2)
@@ -609,7 +889,7 @@ class RLTrainer(BaseVLNCETrainer):
         cands_xy[cands_xy<0] = 0
         cands_xy[cands_xy>=self.bev_dim*self.bev_detail_dim] = self.bev_dim*self.bev_detail_dim-1
         
-        return cands_xy.astype(np.int)
+        return cands_xy.astype(np.int64)
 
     def _nav_bev_variable(self, cur_vp, cur_pos, cur_ori, gmaps):
         batch_pc = []
@@ -645,7 +925,7 @@ class RLTrainer(BaseVLNCETrainer):
             paths_idx_2d = self._discretize_polar_relpos(paths_relpos)
             paths_idx = paths_idx_2d[:,1] * self.bev_dim + paths_idx_2d[:,0]
 
-            bev_nav_masks = np.zeros(self.bev_dim * self.bev_dim).astype(np.bool)
+            bev_nav_masks = np.zeros(self.bev_dim * self.bev_dim).astype(np.bool_)
             bev_nav_masks[cands_idx] = True
             batch_bev_cand_vpids.append(cands_vp)
             batch_bev_nav_masks.append(torch.from_numpy(bev_nav_masks))
@@ -816,9 +1096,19 @@ class RLTrainer(BaseVLNCETrainer):
 
         total_iter = self.config.IL.iters
         log_every  = self.config.IL.log_every
+        self.eval_every = int(os.environ.get("ST_EVAL_EVERY", "2000"))
+        self.eval_episodes = int(os.environ.get("ST_EVAL_EPISODES", "200"))
+        if self.eval_every < log_every or self.eval_episodes < 1:
+            raise ValueError("ST_EVAL_EVERY must be >= IL.log_every and ST_EVAL_EPISODES >= 1")
+        os.makedirs(self.config.CHECKPOINT_FOLDER, exist_ok=True)
         writer     = TensorboardWriter(self.config.TENSORBOARD_DIR if self.local_rank < 1 else None)
 
-        self.scaler = GradScaler()
+        self.amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        self.scaler = GradScaler(enabled=self.amp_dtype == torch.float16,
+                                 init_scale=1024)
+        if getattr(self, "resume_scaler_state", None) is not None:
+            self.scaler.load_state_dict(self.resume_scaler_state)
+        logger.info(f"Online autocast dtype: {self.amp_dtype}")
         logger.info('Traning Starts... GOOD LUCK!')
         for idx in range(start_iter, total_iter, log_every):
             interval = min(log_every, max(total_iter-idx, 0))
@@ -835,7 +1125,13 @@ class RLTrainer(BaseVLNCETrainer):
                     loss_str += f'{k}: {logs[k]:.3f}, '
                     writer.add_scalar(f'loss/{k}', logs[k], cur_iter)
                 logger.info(loss_str)
-                self.save_checkpoint(cur_iter)
+            if cur_iter % self.eval_every == 0 or cur_iter == total_iter:
+                if self.world_size > 1:
+                    distr.barrier()
+                if self.local_rank == 0:
+                    self.save_checkpoint(cur_iter)
+                if self.world_size > 1:
+                    distr.barrier()
         
     def _train_interval(self, interval, ml_weight, sample_ratio):
         self.policy.train()
@@ -857,9 +1153,11 @@ class RLTrainer(BaseVLNCETrainer):
             self.optimizer.zero_grad()
             self.loss = 0.
 
-            with autocast():
+            with autocast(dtype=self.amp_dtype):
                 self.rollout('train', ml_weight, sample_ratio)
             self.scaler.scale(self.loss).backward() # self.loss.backward()
+            if self.manual_gradient_sync:
+                average_gradients_after_backward(self.policy.parameters())
             self.scaler.step(self.optimizer)        # self.optimizer.step()
             self.scaler.update()
 
@@ -867,6 +1165,43 @@ class RLTrainer(BaseVLNCETrainer):
                 pbar.set_postfix({'iter': f'{idx+1}/{interval}'})
             
         return deepcopy(self.logs)
+
+    @torch.no_grad()
+    def _validation_episode_ids(self):
+        """Choose a fixed, scene-balanced validation subset."""
+        count = self.config.EVAL.EPISODE_COUNT
+        if count < 0 or count >= len(self.traj):
+            return self.traj
+        path = self.config.TASK_CONFIG.DATASET.DATA_PATH.format(
+            split=self.config.EVAL.SPLIT
+        )
+        with gzip.open(path, "rt") as handle:
+            episodes = json.load(handle)["episodes"]
+        allowed = set(map(str, self.traj))
+        scenes = defaultdict(list)
+        for episode in episodes:
+            episode_id = str(episode["episode_id"])
+            if episode_id in allowed:
+                scenes[episode["scene_id"]].append(episode_id)
+        if not scenes:
+            raise RuntimeError(f"No validation episodes matched {path}")
+        rng = random.Random(20261120)
+        for ids in scenes.values():
+            rng.shuffle(ids)
+        selected = []
+        scene_names = sorted(scenes)
+        while len(selected) < count:
+            progressed = False
+            for scene in scene_names:
+                if scenes[scene] and len(selected) < count:
+                    selected.append(scenes[scene].pop())
+                    progressed = True
+            if not progressed:
+                break
+        if len(selected) != count:
+            raise RuntimeError(f"Requested {count} validation episodes, found {len(selected)}")
+        logger.info(f"Fixed {self.config.EVAL.SPLIT} subset: {len(selected)} episodes across {len(scene_names)} scenes")
+        return selected
 
     @torch.no_grad()
     def _eval_checkpoint(
@@ -878,7 +1213,6 @@ class RLTrainer(BaseVLNCETrainer):
         if self.local_rank < 1:
             logger.info(f"checkpoint_path: {checkpoint_path}")
         self.config.defrost()
-        self.config = add_2d_laser_to_config(self.config)
         self.config.defrost() 
         self.config.TASK_CONFIG.ENVIRONMENT.ITERATOR_OPTIONS.SHUFFLE = False
         self.config.TASK_CONFIG.ENVIRONMENT.ITERATOR_OPTIONS.MAX_SCENE_REPEAT_STEPS = -1
@@ -923,10 +1257,11 @@ class RLTrainer(BaseVLNCETrainer):
             if os.path.exists(fname) and not os.path.isfile(self.config.EVAL.CKPT_PATH_DIR):
                 print("skipping -- evaluation exists.")
                 return
+        validation_ids = self._validation_episode_ids()
         self.envs = construct_envs(
             self.config, 
             get_env_class(self.config.ENV_NAME),
-            episodes_allowed=self.traj[::5] if self.config.EVAL.fast_eval else self.traj,
+            episodes_allowed=validation_ids,
             auto_reset_done=False, # unseen: 11006 
         )
         dataset_length = sum(self.envs.number_of_episodes)
@@ -1005,7 +1340,6 @@ class RLTrainer(BaseVLNCETrainer):
         checkpoint_path = self.config.INFERENCE.CKPT_PATH
         logger.info(f"checkpoint_path: {checkpoint_path}")
         self.config.defrost()
-        self.config = add_2d_laser_to_config(self.config)
         self.config.defrost() 
         self.config.IL.ckpt_to_load = checkpoint_path
         self.config.TASK_CONFIG.DATASET.SPLIT = self.config.INFERENCE.SPLIT
@@ -1404,11 +1738,56 @@ class RLTrainer(BaseVLNCETrainer):
         else:
             raise NotImplementedError
 
+        motion_reselection = (
+            mode != 'train'
+            and os.environ.get('ST_MOTION_RESELECT', '0').lower() in ('1', 'true', 'yes')
+        )
+        if motion_reselection and self.config.IL.back_algo != 'teleport':
+            raise ValueError('ST_MOTION_RESELECT requires IL.back_algo=teleport')
+
+        # These optional inference rules use policy logits and graph geometry
+        # only.  With no ST_STOP_* variables, the paper's STOP behavior is
+        # unchanged.  Training always retains the original sampled policy.
+        stop_score_mode = (
+            os.environ.get('ST_STOP_SCORE_MODE', 'probability')
+            if mode != 'train' else 'probability'
+        )
+        if stop_score_mode not in ('probability', 'margin'):
+            raise ValueError('ST_STOP_SCORE_MODE must be probability or margin')
+        stop_return_penalty = (
+            float(os.environ.get('ST_STOP_RETURN_PENALTY', '0'))
+            if mode != 'train' else 0.0
+        )
+        if not math.isfinite(stop_return_penalty) or stop_return_penalty < 0:
+            raise ValueError('ST_STOP_RETURN_PENALTY must be finite and nonnegative')
+        tau_text = os.environ.get('ST_EARLY_STOP_MARGIN') if mode != 'train' else None
+        peak_text = os.environ.get('ST_EARLY_STOP_PEAK') if mode != 'train' else None
+        early_tau = float(tau_text) if tau_text is not None else None
+        early_peak = float(peak_text) if peak_text is not None else None
+        if early_tau is not None or early_peak is not None:
+            early_min_steps = int(os.environ.get('ST_EARLY_STOP_MIN_STEPS', '3'))
+            early_patience = int(os.environ.get('ST_EARLY_STOP_PATIENCE', '2'))
+            early_drop = float(os.environ.get('ST_EARLY_STOP_DROP', '0.3'))
+        else:
+            early_min_steps = early_patience = 0
+            early_drop = 0.0
+        use_margin = stop_score_mode == 'margin' or early_tau is not None or early_peak is not None
+
         self.envs.resume_all()
         observations = self.envs.reset()
+        self._teacher_geodesic_cache = (
+            RolloutGeodesicCache(self.envs.num_envs)
+            if mode == 'train' and os.environ.get('ST_CACHE_TEACHER_GEODESICS', '0') == '1'
+            else None
+        )
         instr_max_len = self.config.IL.max_text_len # r2r 80, rxr 200
         instr_pad_id = 1 if self.config.MODEL.task_type == 'rxr' else 0
-        observations = extract_instruction_tokens(observations, self.config.TASK_CONFIG.TASK.INSTRUCTION_SENSOR_UUID,
+        observations = extract_instruction_tokens(
+            observations,
+            self.config.TASK_CONFIG.TASK.INSTRUCTION_SENSOR_UUID,
+            max_length=instr_max_len,
+            pad_id=instr_pad_id,
+        )
             
         batch = batch_obs(observations, self.device)
         # for bs in range(batch['rgb'].shape[0]):
@@ -1444,6 +1823,16 @@ class RLTrainer(BaseVLNCETrainer):
             txt_ids=all_txt_ids,
             txt_masks=all_txt_masks,
         )
+        ens_txt_embeds = []
+        if mode != 'train':
+            for member in self.ens_policies:
+                ens_txt_embeds.append(member.net(
+                    mode='language',
+                    txt_ids=all_txt_ids,
+                    txt_masks=all_txt_masks,
+                ))
+        if motion_reselection and self.ens_policies:
+            raise ValueError('ST_MOTION_RESELECT is not supported with an evaluation ensemble')
 
         loss = 0.
         total_actions = 0.
@@ -1460,7 +1849,53 @@ class RLTrainer(BaseVLNCETrainer):
                                self.config.IL.loc_noise, 
                                self.config.MODEL.merge_ghost,
                                ghost_aug) for _ in range(self.envs.num_envs)]
+        self.ens_gmaps = []
+        if mode != 'train':
+            self.ens_gmaps = [
+                [GraphMap(have_real_pos,
+                          self.config.IL.loc_noise,
+                          self.config.MODEL.merge_ghost,
+                          ghost_aug) for _ in range(self.envs.num_envs)]
+                for _ in self.ens_policies
+            ]
         prev_vp = [None] * self.envs.num_envs
+        stop_margin_histories = [[] for _ in range(self.envs.num_envs)]
+        # Optional hard budget on low-level actions (the VLN-CE protocol
+        # allows 500).  The agent counts its own executed actions and stops
+        # before a planned move could exceed the budget.
+        # Optional "look one step further" rule: a low-confidence STOP (margin
+        # of STOP over the best continuation below the threshold) is deferred
+        # at most ``veto_max`` times per episode.  The usual termination rule
+        # (return to the visited node with the highest STOP score) still
+        # applies afterwards, so the deferred position stays a candidate.
+        veto_text = os.environ.get('ST_STOP_VETO_MARGIN', '').strip() if mode != 'train' else ''
+        veto_margin = float(veto_text) if veto_text else None
+        veto_max = int(os.environ.get('ST_STOP_VETO_MAX', '1'))
+        # Committee variant: defer a STOP when at most this many models (the
+        # primary plus the shadow checkpoints) have STOP as their own best
+        # action.  It replaces the margin test when set.
+        votes_text = os.environ.get('ST_STOP_VETO_VOTES', '').strip() if mode != 'train' else ''
+        veto_votes = int(votes_text) if votes_text else None
+        if veto_votes is not None and not self.ens_policies:
+            raise ValueError('ST_STOP_VETO_VOTES needs shadow checkpoints (ST_ENSEMBLE_CKPTS)')
+        # Second-opinion variant: defer a STOP when a shadow checkpoint's own
+        # STOP margin (STOP minus its best continuation) is below this value.
+        shadow_text = os.environ.get('ST_STOP_VETO_SHADOW_MARGIN', '').strip() if mode != 'train' else ''
+        veto_shadow_margin = float(shadow_text) if shadow_text else None
+        if veto_shadow_margin is not None and not self.ens_policies:
+            raise ValueError('ST_STOP_VETO_SHADOW_MARGIN needs shadow checkpoints (ST_ENSEMBLE_CKPTS)')
+        if sum(x is not None for x in (veto_margin, veto_votes, veto_shadow_margin)) > 1:
+            raise ValueError('Choose one STOP deferral rule')
+        veto_counts = [0] * self.envs.num_envs
+        step_cap_text = os.environ.get('ST_MAX_LOWLEVEL_STEPS', '').strip() if mode != 'train' else ''
+        step_cap = int(step_cap_text) if step_cap_text else None
+        if step_cap is not None and self.config.IL.back_algo != 'control':
+            raise ValueError('ST_MAX_LOWLEVEL_STEPS requires IL.back_algo=control')
+        # Optional analysis-only trace.  It may record simulator ground truth
+        # (distance to goal) for offline study; nothing in it is ever read
+        # back by the policy or the stopping rules.
+        diag_dir = os.environ.get('ST_DIAG_DIR', '').strip() if mode == 'eval' else ''
+        diag_steps = [[] for _ in range(self.envs.num_envs)] if diag_dir else None
 
         ep_fpg, ep_fpl, ep_gel, ep_fweight = [[] for v in range(self.envs.num_envs)], [[] for v in range(self.envs.num_envs)], [[] for v in range(self.envs.num_envs)], [[] for v in range(self.envs.num_envs)]
         for stepk in range(self.max_len):
@@ -1516,12 +1951,16 @@ class RLTrainer(BaseVLNCETrainer):
             txt_embeds = all_txt_embeds[not_done_index]
             waypoint_mode = self.choose_mode()
             if self.use_GAH:
-                all_txt_embeds_vm = self.valuemap_predictor.net(
-                    mode='language',
-                    txt_ids=all_txt_ids,
-                    txt_masks=all_txt_masks,
-                )
-                value_map, knowledge_map = self.get_value_map(mode, all_txt_masks, all_txt_embeds_vm, not_done_index, batch, self.value_gmaps, prev_vp, stepk, waypoint_mode)
+                # The frozen GAH model is an inference-only guide.  Running it
+                # outside the online policy's bf16 autocast also matches the
+                # fp32 validation path used to generate its NumPy heatmap.
+                with torch.no_grad(), autocast(enabled=False):
+                    all_txt_embeds_vm = self.valuemap_predictor.net(
+                        mode='language',
+                        txt_ids=all_txt_ids,
+                        txt_masks=all_txt_masks,
+                    )
+                    value_map, knowledge_map = self.get_value_map(mode, all_txt_masks, all_txt_embeds_vm, not_done_index, batch, self.value_gmaps, prev_vp, stepk, waypoint_mode)
                 #'''
                 wp_outputs = self.policy.net(
                     mode = "value_map",
@@ -1599,26 +2038,81 @@ class RLTrainer(BaseVLNCETrainer):
 
 
             # navigation variable
-            nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, cur_ori, self.gmaps)
-            nav_inputs.update(self._nav_bev_variable(cur_vp, cur_pos, cur_ori, self.gmaps))
-            nav_inputs.update({
-                'mode': 'navigation',
-                'txt_embeds': txt_embeds,
-                'txt_masks': txt_masks,
-                'gmaps': self.gmaps,
-                'batch_cur_vp': cur_vp,
-                "update_graph": False,
-                'use_value_map': False,
-            })
-            no_vp_left = nav_inputs.pop('no_vp_left')
+            # The canonical (actual-heading) frame is evaluated last so the
+            # graph keeps its canonical fused node features.  Optional extra
+            # virtual headings only re-express the same observation.
+            tta_offsets = self.tta_offsets if mode != 'train' else [0.0]
+            use_combo = mode != 'train' and (len(self.ens_policies) > 0 or len(tta_offsets) > 1)
+            primary_lps = []
+            for tta_offset in tta_offsets:
+                nav_ori = cur_ori if tta_offset == 0.0 else [
+                    _quat_with_heading_offset(o, tta_offset) for o in cur_ori
+                ]
+                nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, nav_ori, self.gmaps)
+                nav_inputs.update(self._nav_bev_variable(cur_vp, cur_pos, nav_ori, self.gmaps))
+                nav_inputs.update({
+                    'mode': 'navigation',
+                    'txt_embeds': txt_embeds,
+                    'txt_masks': txt_masks,
+                    'gmaps': self.gmaps,
+                    'batch_cur_vp': cur_vp,
+                    "update_graph": False,
+                    'use_value_map': False,
+                })
+                no_vp_left = nav_inputs.pop('no_vp_left')
 
-            # feed into the model
-            nav_outs = self.policy.net(**nav_inputs)
+                # feed into the model
+                nav_outs = self.policy.net(**nav_inputs)
+                if use_combo:
+                    primary_lps.append(F.log_softmax(nav_outs['fused_logits'].float(), 1))
             nav_logits = nav_outs['fused_logits']
             local_logits = nav_outs['local_logits']
             global_logits = nav_outs['global_logits']
             fuse_weights = nav_outs['fuse_weights']
-                            
+
+            model_lps = None
+            if use_combo:
+                tta_weights = [1.0 / len(primary_lps)] * len(primary_lps)
+                model_lps = [_combine_log_probs(primary_lps, tta_weights, self.ens_mode)]
+                for member, member_gmaps, member_txt in zip(
+                    self.ens_policies, self.ens_gmaps, ens_txt_embeds
+                ):
+                    m_pano_embeds, m_pano_masks = member.net(**vp_inputs)
+                    m_avg_pano_embeds = torch.sum(m_pano_embeds * m_pano_masks.unsqueeze(2), 1) / \
+                        torch.sum(m_pano_masks, 1, keepdim=True)
+                    for i in range(self.envs.num_envs):
+                        member_gmaps[i].update_graph(
+                            prev_vp[i], stepk+1,
+                            cur_vp[i], cur_pos[i], m_avg_pano_embeds[i],
+                            cand_vp[i], cand_pos[i],
+                            m_pano_embeds[i][vp_inputs['nav_types'][i]==1],
+                            cand_real_pos[i])
+                        member_gmaps[i].update_node_pc(cur_vp[i], pc[i], pc_mask[i], pc_feat[i])
+                    member_lps = []
+                    for tta_offset in tta_offsets:
+                        nav_ori = cur_ori if tta_offset == 0.0 else [
+                            _quat_with_heading_offset(o, tta_offset) for o in cur_ori
+                        ]
+                        m_nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, nav_ori, member_gmaps)
+                        m_nav_inputs.update(self._nav_bev_variable(cur_vp, cur_pos, nav_ori, member_gmaps))
+                        m_nav_inputs.update({
+                            'mode': 'navigation',
+                            'txt_embeds': member_txt[not_done_index],
+                            'txt_masks': txt_masks,
+                            'gmaps': member_gmaps,
+                            'batch_cur_vp': cur_vp,
+                            "update_graph": False,
+                            'use_value_map': False,
+                        })
+                        m_nav_inputs.pop('no_vp_left')
+                        if m_nav_inputs['gmap_vp_ids'] != nav_inputs['gmap_vp_ids']:
+                            raise RuntimeError('Ensemble member graph diverged from the primary graph')
+                        m_outs = member.net(**m_nav_inputs)
+                        member_lps.append(F.log_softmax(m_outs['fused_logits'].float(), 1))
+                    model_lps.append(_combine_log_probs(member_lps, tta_weights, self.ens_mode))
+                if os.environ.get('ST_ENSEMBLE_SHADOW', '0') != '1':
+                    nav_logits = _combine_log_probs(model_lps, self.ens_weights, self.ens_mode)
+
             
             #for kk in range(nav_logits.shape[1]):
             #    if nav_inputs['bev_cand_vpids'][i][kk] is not None:
@@ -1626,8 +2120,24 @@ class RLTrainer(BaseVLNCETrainer):
             #            nav_logits[i][kk] = -float('inf')
             nav_probs = F.softmax(nav_logits, 1)
 
+            if use_margin:
+                # STOP versus the strongest valid continuation is comparable
+                # across steps with different numbers of frontier candidates.
+                stop_logits = nav_logits[:, 0].detach().cpu().tolist()
+                continue_logits = nav_logits[:, 1:].amax(dim=1).detach().cpu().tolist()
+
             for i, gmap in enumerate(self.gmaps):
-                gmap.node_stop_scores[cur_vp[i]] = nav_probs[i, 0].data.item()
+                probability = nav_probs[i, 0].data.item()
+                if use_margin:
+                    margin = stop_score(
+                        probability, stop_logits[i], continue_logits[i], mode='margin'
+                    )
+                    stop_margin_histories[i].append(margin)
+                    gmap.node_stop_scores[cur_vp[i]] = (
+                        margin if stop_score_mode == 'margin' else probability
+                    )
+                else:
+                    gmap.node_stop_scores[cur_vp[i]] = probability
             
             if self.use_GAH:
                 v_nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, cur_ori, self.value_gmaps)
@@ -1666,11 +2176,85 @@ class RLTrainer(BaseVLNCETrainer):
             else:
                 raise NotImplementedError
             cpu_a_t = a_t.cpu().numpy()
-            
+            argmax_a_t = cpu_a_t.copy()
+            if early_tau is not None or early_peak is not None:
+                for i in range(self.envs.num_envs):
+                    if should_early_stop(
+                        stop_margin_histories[i], min_steps=early_min_steps,
+                        tau_early=early_tau, peak_threshold=early_peak,
+                        patience=early_patience, drop=early_drop,
+                    ):
+                        cpu_a_t[i] = 0
+
+            vetoed = [False] * self.envs.num_envs
+            if veto_margin is not None or veto_votes is not None or veto_shadow_margin is not None:
+                for i in range(self.envs.num_envs):
+                    if cpu_a_t[i] != 0 or no_vp_left[i] or stepk >= self.max_len - 1:
+                        continue
+                    if veto_counts[i] >= veto_max:
+                        continue
+                    row_logits = nav_logits[i].detach().float()
+                    if row_logits.numel() < 2:
+                        continue
+                    best_value, best_index = row_logits[1:].max(dim=0)
+                    if not math.isfinite(float(best_value.item())):
+                        continue
+                    if veto_votes is not None:
+                        stop_votes = sum(int(lp[i].argmax().item() == 0) for lp in model_lps)
+                        defer = stop_votes <= veto_votes
+                    elif veto_shadow_margin is not None:
+                        shadow_margins = [
+                            float(lp[i, 0].item()) - float(lp[i, 1:].max().item())
+                            for lp in model_lps[1:]
+                        ]
+                        defer = min(shadow_margins) < veto_shadow_margin
+                    else:
+                        defer = float(row_logits[0].item()) - float(best_value.item()) < veto_margin
+                    if defer:
+                        cpu_a_t[i] = 1 + int(best_index.item())
+                        veto_counts[i] += 1
+                        vetoed[i] = True
+
+            diag_rows = None
+            if diag_steps is not None:
+                diag_rows = []
+                for i in range(self.envs.num_envs):
+                    row_logits = nav_logits[i].detach().float()
+                    cont = row_logits[1:]
+                    best_cont = float(cont.max().item()) if cont.numel() else float('-inf')
+                    row = {
+                        'step': stepk,
+                        'vp': cur_vp[i],
+                        'pos': [float(x) for x in cur_pos[i]],
+                        # analysis only -- never used for a decision
+                        'gt_dist': float(self.envs.call_at(i, 'current_dist_to_goal')),
+                        'stop_prob': float(nav_probs[i, 0].item()),
+                        'stop_margin': float(row_logits[0].item()) - best_cont,
+                        'n_ghost': len(self.gmaps[i].ghost_pos),
+                        'argmax': int(argmax_a_t[i]),
+                        'act': int(cpu_a_t[i]),
+                        'l_argmax': int(cpu_l_t[i]),
+                        'g_argmax': int(cpu_g_t[i]),
+                        'fuse_w': float(fuse_weights[i].item()),
+                        'vetoed': bool(vetoed[i]),
+                    }
+                    if model_lps is not None:
+                        row['m_stop_prob'] = [float(lp[i, 0].exp().item()) for lp in model_lps]
+                        row['m_argmax'] = [int(lp[i].argmax().item()) for lp in model_lps]
+                        row['m_margin'] = [
+                            float(lp[i, 0].item()) - (float(lp[i, 1:].max().item()) if lp.shape[1] > 1 else float('-inf'))
+                            for lp in model_lps
+                        ]
+                    diag_rows.append(row)
+                    diag_steps[i].append(row)
+
 
             # make equiv action
             env_actions = []
-            use_tryout = (self.config.IL.tryout and not self.config.TASK_CONFIG.SIMULATOR.HABITAT_SIM_V0.ALLOW_SLIDING)
+            use_tryout = bool(self.config.IL.tryout) if motion_reselection else (
+                self.config.IL.tryout
+                and not self.config.TASK_CONFIG.SIMULATOR.HABITAT_SIM_V0.ALLOW_SLIDING
+            )
             for i, gmap in enumerate(self.gmaps):
                 if mode == 'eval':
                     ep_fweight[i].append(fuse_weights[i].item())
@@ -1680,15 +2264,61 @@ class RLTrainer(BaseVLNCETrainer):
                         g_ghost_vp = nav_inputs['gmap_vp_ids'][i][cpu_g_t[i]]
                         l_ghost_vp = nav_inputs['bev_cand_vpids'][i][cpu_l_t[i]]
                         ep_gel[i].append(g_ghost_vp == l_ghost_vp)
-                if cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i]:
+                cap_forced = False
+                steps_used = None
+                if step_cap is not None:
+                    steps_used = int(self.envs.call_at(i, 'get_steps_taken'))
+                    if not (cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i]):
+                        plan_ghost = nav_inputs['gmap_vp_ids'][i][cpu_a_t[i]]
+                        _, plan_front = gmap.front_to_ghost_dist(plan_ghost)
+                        plan_route = [gmap.node_pos[vp] for vp in gmap.shortest_path[cur_vp[i]][plan_front][1:]]
+                        plan_route.append(gmap.ghost_aug_pos[plan_ghost])
+                        # keep one action in reserve for the final STOP
+                        if steps_used + _path_cost_upper(cur_pos[i], plan_route) + 1 > step_cap:
+                            cap_forced = True
+                if cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i] or cap_forced:
                     if mode == 'eval':
                         ep_fpg[i].append(float(cpu_a_t[i] == cpu_g_t[i]))
                         ep_fpl[i].append(float(cpu_a_t[i] == cpu_l_t[i]))
                     # stop at node with max stop_prob
-                    vp_stop_scores = [(vp, stop_score) for vp, stop_score in gmap.node_stop_scores.items()]
-                    stop_scores = [s[1] for s in vp_stop_scores]
-                    stop_vp = vp_stop_scores[np.argmax(stop_scores)][0]
+                    if stop_score_mode != 'probability' or stop_return_penalty:
+                        return_distances = (
+                            gmap.shortest_dist[cur_vp[i]] if stop_return_penalty else None
+                        )
+                        stop_vp = choose_stop_node(
+                            gmap.node_stop_scores, return_distances,
+                            stop_return_penalty,
+                        )
+                    else:
+                        vp_stop_scores = [(vp, score) for vp, score in gmap.node_stop_scores.items()]
+                        stop_scores = [s[1] for s in vp_stop_scores]
+                        stop_vp = vp_stop_scores[np.argmax(stop_scores)][0]
+                    cap_stay = False
+                    if step_cap is not None and stop_vp != cur_vp[i]:
+                        return_route = [gmap.node_pos[vp] for vp in gmap.shortest_path[cur_vp[i]][stop_vp][1:]]
+                        if steps_used + _path_cost_upper(cur_pos[i], return_route) + 1 > step_cap:
+                            stop_vp = cur_vp[i]
+                            cap_stay = True
                     stop_pos = gmap.node_pos[stop_vp]
+                    if diag_rows is not None:
+                        if cap_forced:
+                            reason = 'cap'
+                        elif argmax_a_t[i] == 0:
+                            reason = 'argmax'
+                        elif cpu_a_t[i] == 0:
+                            reason = 'early'
+                        elif no_vp_left[i]:
+                            reason = 'novp'
+                        else:
+                            reason = 'maxlen'
+                        diag_rows[i]['cap_stay'] = cap_stay
+                        diag_rows[i]['steps_used'] = steps_used
+                        diag_rows[i]['stop_reason'] = reason
+                        diag_rows[i]['stop_vp'] = stop_vp
+                        diag_rows[i]['node_stop_scores'] = {
+                            vp: float(score) for vp, score in gmap.node_stop_scores.items()
+                        }
+                        diag_rows[i]['back_dist'] = float(gmap.shortest_dist[cur_vp[i]][stop_vp])
                     if self.config.IL.back_algo == 'control':
                         back_path = [(vp, gmap.node_pos[vp]) for vp in gmap.shortest_path[cur_vp[i]][stop_vp]]
                         back_path = back_path[1:]
@@ -1730,6 +2360,11 @@ class RLTrainer(BaseVLNCETrainer):
                     ghost_pos = gmap.ghost_aug_pos[ghost_vp]
                     _, front_vp = gmap.front_to_ghost_dist(ghost_vp)
                     front_pos = gmap.node_pos[front_vp]
+                    if diag_rows is not None:
+                        diag_rows[i]['ghost_vp'] = ghost_vp
+                        diag_rows[i]['ghost_pos'] = [float(x) for x in ghost_pos]
+                        diag_rows[i]['front_vp'] = front_vp
+                        diag_rows[i]['front_dist'] = float(gmap.shortest_dist[cur_vp[i]][front_vp])
                     if self.config.VIDEO_OPTION:
                         teacher_action_cpu = teacher_actions[i].cpu().item()
                         if teacher_action_cpu in [0, -100]:
@@ -1764,15 +2399,55 @@ class RLTrainer(BaseVLNCETrainer):
                             'obs': observations[i]
                         }
                     )
-                    prev_vp[i] = front_vp
-                    if self.config.MODEL.consume_ghost:
-                        gmap.delete_ghost(ghost_vp)
-                        if self.use_GAH:
-                            self.value_gmaps[i].delete_ghost(ghost_vp)
+                    if motion_reselection:
+                        vp_ids = nav_inputs['gmap_vp_ids'][i]
+                        scores = nav_logits[i].detach().cpu().tolist()[:len(vp_ids)]
+                        attempt_indices = ranked_ghost_attempts(cpu_a_t[i], vp_ids, scores)
+                        attempts = [{
+                            'front_vp': front_vp,
+                            'front_pos': front_pos,
+                            'ghost_vp': ghost_vp,
+                            'ghost_pos': ghost_pos,
+                            'back_path': back_path,
+                            'tryout': use_tryout,
+                        }]
+                        for second_index in attempt_indices[1:]:
+                            second_ghost = vp_ids[second_index]
+                            _, second_front = gmap.front_to_ghost_dist(second_ghost)
+                            attempts.append({
+                                'front_vp': second_front,
+                                'front_pos': gmap.node_pos[second_front],
+                                'ghost_vp': second_ghost,
+                                'ghost_pos': gmap.ghost_aug_pos[second_ghost],
+                                'back_path': None,
+                                'tryout': use_tryout,
+                            })
+                        env_actions[-1]['action']['motion_reselection'] = True
+                        env_actions[-1]['action']['attempts'] = attempts
+                    else:
+                        prev_vp[i] = front_vp
+                        if self.config.MODEL.consume_ghost:
+                            gmap.delete_ghost(ghost_vp)
+                            if self.use_GAH:
+                                self.value_gmaps[i].delete_ghost(ghost_vp)
+                            for member_gmaps in self.ens_gmaps:
+                                member_gmaps[i].delete_ghost(ghost_vp)
 
 
             outputs = self.envs.step(env_actions)
             observations, _, dones, infos = [list(x) for x in zip(*outputs)]
+
+            if motion_reselection:
+                for i, (env_action, info) in enumerate(zip(env_actions, infos)):
+                    if env_action['action']['act'] != 4:
+                        continue
+                    graphs = [self.gmaps[i]]
+                    if self.use_GAH:
+                        graphs.append(self.value_gmaps[i])
+                    prev_vp[i] = commit_attempts(
+                        graphs, info['reselection'],
+                        consume_ghost=self.config.MODEL.consume_ghost,
+                    )
 
             # calculate metric
             if mode == 'eval':
@@ -1809,7 +2484,19 @@ class RLTrainer(BaseVLNCETrainer):
                     metric['ep_gel'] = sum(ep_gel[i])/len(ep_gel[i])
                     metric['ep_fweight'] = sum(ep_fweight[i])/len(ep_fweight[i])
                     self.stat_eps[ep_id] = metric
-                    self.pbar.update()
+                    if diag_steps is not None:
+                        os.makedirs(diag_dir, exist_ok=True)
+                        with open(os.path.join(
+                            diag_dir, f'diag_r{self.local_rank}_w{self.world_size}.jsonl'
+                        ), 'a') as handle:
+                            handle.write(json.dumps({
+                                'ep_id': str(ep_id),
+                                'metric': {k: float(v) for k, v in metric.items()},
+                                'final_pos': [float(x) for x in pred_path[-1]],
+                                'steps': diag_steps[i],
+                            }) + '\n')
+                    if self.pbar is not None:
+                        self.pbar.update()
 
             # record path
             if mode == 'infer':
@@ -1848,7 +2535,13 @@ class RLTrainer(BaseVLNCETrainer):
                         if self.use_GAH :
                             self.value_gmaps.pop(i)
                         self.gmaps.pop(i)
+                        for member_gmaps in self.ens_gmaps:
+                            member_gmaps.pop(i)
+                        if diag_steps is not None:
+                            diag_steps.pop(i)
+                        veto_counts.pop(i)
                         prev_vp.pop(i)
+                        stop_margin_histories.pop(i)
 
             if self.envs.num_envs == 0:
                 break
@@ -1862,3 +2555,10 @@ class RLTrainer(BaseVLNCETrainer):
             loss = ml_weight * loss / total_actions
             self.loss += loss
             self.logs['IL_loss'].append(loss.item())
+            if self._teacher_geodesic_cache is not None:
+                self.logs['teacher_geodesic_cache_hits'].append(
+                    self._teacher_geodesic_cache.hits
+                )
+                self.logs['teacher_geodesic_cache_misses'].append(
+                    self._teacher_geodesic_cache.misses
+                )

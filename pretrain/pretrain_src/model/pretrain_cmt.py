@@ -1,5 +1,6 @@
 from collections import defaultdict
 import math
+import os
 import cv2
 import numpy as np
 
@@ -103,6 +104,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
         self.init_weights()
         self.tie_weights()
         self.projector, self.bev_pos_fts = build_projector()
+        self.reuse_last_bev = os.environ.get('STBOOSTER_REUSE_LAST_BEV') == '1'
 
     def drop_feats(self, batch):
         for ft_name in ['traj_view_img_fts', 'bev_fts']:
@@ -135,7 +137,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
         plt.show()
 
     def lift_splat(self, batch):
-        rgbs = batch.pop('rgbs')#bs*views*14*14*768
+        rgbs = batch.pop('rgbs').float()#bs*views*14*14*768
         depths = batch.pop('depths')#bs*views*1*14*14
         T_c2w = batch.pop('T_c2w')
         T_w2c = batch.pop('T_w2c')
@@ -155,7 +157,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
 
         # splat
         pc = pc - S_w2c
-        ones = torch.ones(pc.shape[:2]).unsqueeze(-1).cuda()
+        ones = torch.ones((*pc.shape[:2], 1), device=pc.device, dtype=pc.dtype)
         pc1 = torch.cat([pc, ones], dim=-1)                         # bs, N, 4
         pc1 = torch.matmul(pc1, T_w2c.squeeze(1).transpose(1, 2))   # bs, N, 4
         pc = pc1[:, :, :3]  
@@ -180,7 +182,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
 
 
     def lift_path_splat(self, batch):
-        rgbses = batch.pop('rgbses')#(bs*lens)*views*(14*14)*768
+        rgbses = batch.pop('rgbses').float()#(bs*lens)*views*(14*14)*768
         depthses = batch.pop('depthses')#bs*lens*views*1*14*14
         T_c2ws = batch.pop('T_c2ws')
         T_w2cs = batch.pop('T_w2cs')
@@ -200,7 +202,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
 
         # splat
         pc = pc - S_w2cs
-        ones = torch.ones(pc.shape[:2]).unsqueeze(-1).cuda()
+        ones = torch.ones((*pc.shape[:2], 1), device=pc.device, dtype=pc.dtype)
         pc1 = torch.cat([pc, ones], dim=-1)                         # bs, N, 4
         pc1 = torch.matmul(pc1, T_w2cs.squeeze(1).transpose(1, 2))   # bs, N, 4
         pc = pc1[:, :, :3]  
@@ -223,8 +225,30 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
 
         return batch
 
+    def prepare_path_and_current_bev(self, batch):
+        if not self.reuse_last_bev:
+            batch = self.lift_splat(batch)
+            return self.lift_path_splat(batch)
+
+        batch = self.lift_path_splat(batch)
+        # The current viewpoint is the final viewpoint in each flattened path.
+        # Its RGB/depth, camera transforms and global position feature are
+        # identical to the final path entry for all R2R trajectory prefixes.
+        last_indices = []
+        total_steps = 0
+        for path_len in batch['traj_step_lens']:
+            total_steps += path_len
+            last_indices.append(total_steps - 1)
+        if total_steps != batch['bev_ftses'].size(0):
+            raise ValueError('Trajectory lengths do not match projected BEV views')
+        indices = torch.tensor(last_indices, device=batch['bev_ftses'].device)
+        batch['bev_fts'] = batch['bev_ftses'].index_select(0, indices)
+        batch['bev_masks'] = batch['bev_maskses'].index_select(0, indices)
+        batch['bev_pos_fts'] = batch['bev_pos_ftses'].index_select(0, indices)
+        return batch
+
     def lift_sem_splat(self, batch):
-        rgbs = batch.pop('rgbs')
+        rgbs = batch.pop('rgbs').float()
         depths = batch.pop('depths')#bs*views*1*14*14
         sems = batch.pop('sems')
         T_c2w = batch.pop('T_c2w')
@@ -244,7 +268,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
 
         # splat
         pc = pc - S_w2c
-        ones = torch.ones(pc.shape[:2]).unsqueeze(-1).cuda()
+        ones = torch.ones((*pc.shape[:2], 1), device=pc.device, dtype=pc.dtype)
         pc1 = torch.cat([pc, ones], dim=-1)                         # bs, N, 4
         pc1 = torch.matmul(pc1, T_w2c.squeeze(1).transpose(1, 2))   # bs, N, 4
         pc = pc1[:, :, :3]                                          # bs, N, 3
@@ -284,8 +308,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
     def forward(self, batch, task, compute_loss=True):
         batch = defaultdict(lambda: None, batch)
         if task.startswith('mlm'):
-            batch = self.lift_splat(batch)
-            batch = self.lift_path_splat(batch)
+            batch = self.prepare_path_and_current_bev(batch)
             batch = self.drop_feats(batch)
             return self.forward_mlm(
                 batch['txt_ids'], batch['txt_lens'], batch['traj_view_img_fts'], batch['traj_view_dep_fts'],
@@ -310,8 +333,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
                 batch['vp_obj_mrc_masks'], batch['vp_obj_probs'], compute_loss
             )
         elif task.startswith('sap'):
-            batch = self.lift_splat(batch)
-            batch = self.lift_path_splat(batch)
+            batch = self.prepare_path_and_current_bev(batch)
             batch = self.drop_feats(batch)
             return self.forward_sap(
                 batch['txt_ids'], batch['txt_lens'], batch['traj_view_img_fts'], batch['traj_view_dep_fts'],
@@ -326,8 +348,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
                 batch['bev_cand_idxses'], batch['bev_nav_maskses'], batch['bev_path_idxs']
             )           
         elif task.startswith('map'):
-            batch = self.lift_splat(batch)
-            batch = self.lift_path_splat(batch)
+            batch = self.prepare_path_and_current_bev(batch)
             batch = self.drop_feats(batch)
             return self.forward_map(
                 batch['txt_ids'], batch['txt_lens'], batch['traj_view_img_fts'], batch['traj_view_dep_fts'],

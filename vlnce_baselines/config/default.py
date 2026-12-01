@@ -1,4 +1,7 @@
 from typing import List, Optional, Union
+from copy import deepcopy
+import math
+import os
 
 import habitat_baselines.config.default
 from habitat.config.default import CONFIG_FILE_SEPARATOR
@@ -187,6 +190,38 @@ def purge_keys(config: CN, keys: List[str]) -> None:
         config.register_deprecated_key(k)
 
 
+def _add_st_occupancy_sensors(config: CN) -> None:
+    """Add four low-height range views for optional waypoint occupancy.
+
+    These are ordinary observations at the current pose.  Their geometry
+    follows the SafeVLN 360-degree scan and carries no goal or path data.
+    """
+    if os.environ.get("ST_OCC_WAYPOINT", "0") != "1":
+        return
+    task_config = config.TASK_CONFIG
+    task_config.defrost()
+    base = task_config.SIMULATOR.DEPTH_SENSOR
+    sensors = task_config.SIMULATOR.AGENT_0.SENSORS
+    headings = (0.0, 3.0 * math.pi / 2.0, math.pi, math.pi / 2.0)
+    for index, heading in enumerate(headings):
+        name = "ST_OCC_{}".format(index)
+        sensor = deepcopy(base)
+        sensor.UUID = name.lower()
+        sensor.WIDTH = 360
+        sensor.HEIGHT = 1
+        sensor.HFOV = 90
+        sensor.POSITION = [0.0, 0.24, 0.0]
+        sensor.ORIENTATION = [0.0, heading, 0.0]
+        sensor.MIN_DEPTH = 0.0
+        sensor.MAX_DEPTH = 3.0
+        sensor.NORMALIZE_DEPTH = True
+        setattr(task_config.SIMULATOR, name, sensor)
+        if name not in sensors:
+            sensors.append(name)
+    task_config.SIMULATOR.AGENT_0.SENSORS = sensors
+    task_config.freeze()
+
+
 def get_config(
     config_paths: Optional[Union[List[str], str]] = None,
     opts: Optional[list] = None,
@@ -226,5 +261,6 @@ def get_config(
         config.CMD_TRAILING_OPTS = opts
         config.merge_from_list(opts)
 
+    _add_st_occupancy_sensors(config)
     config.freeze()
     return config

@@ -304,7 +304,13 @@ class VLNCEDaggerEnv(habitat.RLEnv):
         
         return post_distance
     
+    def get_steps_taken(self):
+        """Low-level actions executed so far in this episode (the agent's own
+        action count; STOP counts as one action)."""
+        return int(getattr(self, '_ll_steps', 0))
+
     def reset(self):
+        self._ll_steps = 0
         observations = self._env.reset()
         if self.video_option:
             info = self.get_info(observations)
@@ -320,6 +326,7 @@ class VLNCEDaggerEnv(habitat.RLEnv):
     def wrap_act(self, act, vis_info):
         ''' wrap action, get obs if video_option '''
         observations = None
+        self._ll_steps = getattr(self, '_ll_steps', 0) + 1
         if self.video_option:
             observations = self._env.step(act)
             info = self.get_info(observations)
@@ -419,6 +426,118 @@ class VLNCEDaggerEnv(habitat.RLEnv):
                             if self._env.sim.previous_step_collided:
                                 break
                         break
+
+    def motion_step_control(self, pos, tryout, vis_info):
+        """Execute a ghost target and classify motion without goal information.
+
+        Habitat's collision flag may be set even when sliding moved the agent.
+        A retry is justified only after stationary Tryout probes or a blocked
+        Tryout tail.  The direct step budget matches the legacy controller.
+        """
+        act_f = HabitatSimActions.MOVE_FORWARD
+        uni_f = self._env.sim.get_agent(0).agent_config.action_space[act_f].actuation.amount
+        start_state = self._env.sim.get_agent_state()
+        start_pos = np.asarray(start_state.position, dtype=np.float32)
+        target_pos = np.asarray(pos, dtype=np.float32)
+
+        def distance(a, b):
+            a = np.asarray(a, dtype=np.float32)
+            b = np.asarray(b, dtype=np.float32)
+            return float(np.linalg.norm(a[[0, 2]] - b[[0, 2]]))
+
+        start_remaining = distance(start_pos, target_pos)
+        travelled = 0.0
+        collisions = 0
+        tryout_probes = 0
+        tryout_started = False
+
+        def forward_once():
+            nonlocal travelled, collisions
+            before = np.asarray(self._env.sim.get_agent_state().position, dtype=np.float32)
+            self.wrap_act(act_f, vis_info)
+            after = np.asarray(self._env.sim.get_agent_state().position, dtype=np.float32)
+            moved = distance(before, after)
+            travelled += moved
+            collisions += int(bool(self._env.sim.previous_step_collided))
+            return moved, distance(after, target_pos)
+
+        def finish(outcome, reason=None):
+            position = self._env.sim.get_agent_state().position
+            remaining = distance(position, target_pos)
+            reached = remaining <= 0.5
+            return {
+                "outcome": "reached" if reached else outcome,
+                "reached": reached,
+                "trapped": outcome == "trapped" and not reached,
+                "remaining_distance": remaining,
+                "travelled_distance": travelled,
+                "net_progress": start_remaining - remaining,
+                "collision_count": collisions,
+                "tryout_started": tryout_started,
+                "tryout_probe_count": tryout_probes,
+                "trap_reason": reason if not reached else None,
+            }
+
+        # Preserve the original floor(distance / forward step) motion budget.
+        if start_remaining <= 1.0e-6:
+            return finish("reached")
+        ang, dis = calculate_vp_rel_pos(
+            start_state.position, pos, heading_from_quaternion(start_state.rotation)
+        )
+        self.turn(ang, vis_info)
+        planned_steps = int(dis // uni_f)
+        completed_steps = 0
+        blocked = False
+        for _ in range(planned_steps):
+            moved, remaining = forward_once()
+            if remaining <= 1.0e-6:
+                return finish("reached")
+            if moved <= 1.0e-3:
+                blocked = True
+                break
+            # Sliding with nonzero motion is not a blocked action.
+            completed_steps += 1
+
+        current_remaining = distance(self._env.sim.get_agent_state().position, target_pos)
+        progress = start_remaining - current_remaining
+        if not blocked:
+            if progress > 1.0e-2:
+                return finish("progressed")
+            if planned_steps == 0 or not tryout:
+                return finish("inconclusive")
+        elif not tryout:
+            return finish("progressed" if progress > 1.0e-2 else "inconclusive")
+
+        tryout_started = True
+        remaining_steps = max(0, planned_steps - completed_steps)
+        try_ang = random.choice([math.radians(90), math.radians(270)])
+        self.turn(try_ang, vis_info)
+        if try_ang == math.radians(90):
+            turn_seqs = [(0, 270), (330, 300), (330, 330),
+                         (300, 30), (330, 60), (330, 90)]
+        else:
+            turn_seqs = [(0, 90), (30, 60), (30, 30),
+                         (60, 330), (30, 300), (30, 270)]
+
+        for head_turn, tail_turn in turn_seqs:
+            self.turn(math.radians(head_turn), vis_info)
+            tryout_probes += 1
+            moved, remaining = forward_once()
+            if remaining <= 1.0e-6:
+                return finish("reached")
+            if moved <= 1.0e-3:
+                continue
+            self.turn(math.radians(tail_turn), vis_info)
+            for _ in range(remaining_steps):
+                moved, remaining = forward_once()
+                if remaining <= 1.0e-6:
+                    return finish("reached")
+                if moved <= 1.0e-3:
+                    return finish("trapped", "tail_blocked")
+            end_remaining = distance(self._env.sim.get_agent_state().position, target_pos)
+            outcome = "progressed" if start_remaining - end_remaining > 1.0e-2 else "inconclusive"
+            return finish(outcome)
+        return finish("trapped", "probes_exhausted")
     
     def multi_step_control(self, path, tryout, vis_info):
         for vp, vp_pos in path: #path[::-1]:
@@ -436,23 +555,51 @@ class VLNCEDaggerEnv(habitat.RLEnv):
 
     def step(self, action, vis_info, *args, **kwargs):
         act = action['act']
+        reselection_result = None
 
         if act == 4: # high to low
             if self.video_option:
                 self.get_plan_frame(vis_info)
 
-            # 1. back to front node
-            if action['back_path'] is None:
-                self.teleport(action['front_pos'])
+            if action.get('motion_reselection'):
+                attempts = action['attempts']
+                if not attempts or any(item['back_path'] is not None for item in attempts):
+                    raise ValueError('motion re-selection requires teleport front routes')
+                attempted_ghosts = []
+                outcomes = []
+                last_front_vp = str(action['cur_vp'])
+                for attempt in attempts:
+                    self.teleport(attempt['front_pos'])
+                    last_front_vp = str(attempt['front_vp'])
+                    state = self._env.sim.get_agent_state()
+                    observations = self.get_observation_at(state.position, state.rotation)
+                    result = self.motion_step_control(
+                        attempt['ghost_pos'], attempt['tryout'], vis_info
+                    )
+                    state = self._env.sim.get_agent_state()
+                    observations = self.get_observation_at(state.position, state.rotation)
+                    attempted_ghosts.append(attempt['ghost_vp'])
+                    outcomes.append(result)
+                    if result['outcome'] != 'trapped':
+                        break
+                reselection_result = {
+                    'attempted_ghosts': attempted_ghosts,
+                    'last_front_vp': last_front_vp,
+                    'outcomes': outcomes,
+                    'retry_used': len(attempted_ghosts) > 1,
+                }
             else:
-                self.multi_step_control(action['back_path'], action['tryout'], vis_info)
-            agent_state = self._env.sim.get_agent_state()
-            observations = self.get_observation_at(agent_state.position, agent_state.rotation)
+                # Original controller remains the default for paired evaluation.
+                if action['back_path'] is None:
+                    self.teleport(action['front_pos'])
+                else:
+                    self.multi_step_control(action['back_path'], action['tryout'], vis_info)
+                agent_state = self._env.sim.get_agent_state()
+                observations = self.get_observation_at(agent_state.position, agent_state.rotation)
 
-            # 2. forward to ghost node
-            self.single_step_control(action['ghost_pos'], action['tryout'], vis_info)
-            agent_state = self._env.sim.get_agent_state()
-            observations = self.get_observation_at(agent_state.position, agent_state.rotation)
+                self.single_step_control(action['ghost_pos'], action['tryout'], vis_info)
+                agent_state = self._env.sim.get_agent_state()
+                observations = self.get_observation_at(agent_state.position, agent_state.rotation)
 
         elif act == 0:   # stop
             if self.video_option:
@@ -465,6 +612,7 @@ class VLNCEDaggerEnv(habitat.RLEnv):
                 self.multi_step_control(action['back_path'], action['tryout'], vis_info)
 
             # 2. stop
+            self._ll_steps = getattr(self, '_ll_steps', 0) + 1
             observations = self._env.step(act)
             if self.video_option:
                 info = self.get_info(observations)
@@ -483,6 +631,9 @@ class VLNCEDaggerEnv(habitat.RLEnv):
         reward = self.get_reward(observations)
         done = self.get_done(observations)
         info = self.get_info(observations)
+        if reselection_result is not None:
+            info = dict(info)
+            info['reselection'] = reselection_result
 
         if self.video_option and done:
             # if 0 < info["spl"] <= 0.6:

@@ -703,18 +703,21 @@ class GlobalMapEncoder(nn.Module):
                 if split_bev_path_embeds is not None:
                     i_traj_bev_embeds = split_bev_path_embeds[i] 
                     node_input = torch.sum(i_traj_embeds[t], 0) / split_traj_vp_lens[i][t]
-                    bev_input = torch.sum(i_traj_bev_embeds[t], 0) / 144
+                    bev_input = torch.mean(i_traj_bev_embeds[t], 0)
                     sap_input = torch.cat([node_input, bev_input], 0)
                     visited_vp_fts[traj_vpids[i][t]] = self.sap_fuse_linear(sap_input)
                     #visited_vp_fts[traj_vpids[i][t]] = self.sap_fuse_linear(torch.cat([torch.sum(i_traj_embeds[t], 0) / split_traj_vp_lens[i][t], torch.sum(i_traj_bev_embeds[t], 0) / 144], 1))
                 else:
                     visited_vp_fts[traj_vpids[i][t]] = torch.sum(i_traj_embeds[t], 0) / split_traj_vp_lens[i][t]
+                if split_bev_path_embeds is not None:
+                    cand_bev = i_traj_bev_embeds[t].index_select(
+                        0, split_bev_cand_idxses[i][t][1:1 + len(traj_cand_vpids[i][t])].long()
+                    )
                 for j, vp in enumerate(traj_cand_vpids[i][t]):
                     if vp not in visited_vp_fts:
                         unvisited_vp_fts.setdefault(vp, [])
                         if split_bev_path_embeds is not None:
-                            bev_idj = split_bev_cand_idxses[i][t][j+1].item()#first is stop node
-                            unvisited_vp_fts[vp].append(self.sap_fuse_linear(torch.cat([i_traj_embeds[t][j], i_traj_bev_embeds[t][bev_idj]], 0)))
+                            unvisited_vp_fts[vp].append(self.sap_fuse_linear(torch.cat([i_traj_embeds[t][j], cand_bev[j]], 0)))
                         else:
                             unvisited_vp_fts[vp].append(i_traj_embeds[t][j])
 
@@ -753,12 +756,14 @@ class GlobalMapEncoder(nn.Module):
             i_traj_bev_embeds = split_bev_path_embeds[i] 
             
             for t in range(len(split_traj_embeds[i])):  
-                visited_vp_fts[traj_vpids[i][t]] = torch.cat([torch.sum(i_traj_embeds[t], 0) / split_traj_vp_lens[i][t] , torch.sum(i_traj_bev_embeds[t], 0) / 144.],0)
+                visited_vp_fts[traj_vpids[i][t]] = torch.cat([torch.sum(i_traj_embeds[t], 0) / split_traj_vp_lens[i][t] , torch.mean(i_traj_bev_embeds[t], 0)],0)
+                cand_bev = i_traj_bev_embeds[t].index_select(
+                    0, split_bev_cand_idxses[i][t][1:1 + len(traj_cand_vpids[i][t])].long()
+                )
                 for j, vp in enumerate(traj_cand_vpids[i][t]):
                     if vp not in visited_vp_fts:
                         unvisited_vp_fts.setdefault(vp, [])
-                        bev_idj = split_bev_cand_idxses[i][t][j+1].item()#first is stop node
-                        unvisited_vp_fts[vp].append(torch.cat([i_traj_embeds[t][j] , i_traj_bev_embeds[t][bev_idj]], 0))
+                        unvisited_vp_fts[vp].append(torch.cat([i_traj_embeds[t][j] , cand_bev[j]], 0))
                         #unvisited_vp_fts[vp].append(self.sap_fuse_linear(torch.cat([i_traj_embeds[t][j], i_traj_bev_embeds[t][bev_idj]], 0)))
 
             gmap_img_fts = []
@@ -849,6 +854,38 @@ class GlocalTextPathCMT(BertPreTrainedModel):
         
         self.init_weights()
 
+    def _node_to_cell(self, gmap_embeds, gmap_step_ids, bev_path_idxs):
+        """Project visible path nodes onto the BEV grid without host syncs.
+
+        The original implementation built float64 NumPy distance volumes and
+        called ``.item()`` once per path node.  Here all per-cell distances,
+        step lookup and weighted feature sums stay on the active device.
+        Flat grid indices consistently use row * bev_dim + column.
+        """
+        dim = self.bev_dim
+        batch_size, num_steps = bev_path_idxs.shape
+        valid = bev_path_idxs.ge(0)
+        safe_idxs = bev_path_idxs.clamp(min=0)
+        node_coords = torch.stack((safe_idxs // dim, safe_idxs % dim), dim=-1).float()
+        axis = torch.arange(dim, device=gmap_embeds.device, dtype=torch.float32)
+        rows, cols = torch.meshgrid(axis, axis, indexing='ij')
+        cell_coords = torch.stack((rows, cols), dim=-1).reshape(1, dim * dim, 1, 2)
+        dists = torch.linalg.vector_norm(cell_coords - node_coords[:, None], dim=-1)
+        dmin = dists.amin(dim=1, keepdim=True)
+        dmax = dists.amax(dim=1, keepdim=True)
+        weights = (dmax - dists) / (dmax - dmin).clamp_min(1e-6)
+
+        step_ids = torch.arange(1, num_steps + 1, device=gmap_embeds.device)
+        matches = gmap_step_ids.unsqueeze(-1).eq(step_ids.view(1, 1, -1))
+        found = matches.any(dim=1)
+        node_positions = matches.to(torch.int32).argmax(dim=1)
+        node_features = gmap_embeds.gather(
+            1, node_positions.unsqueeze(-1).expand(-1, -1, gmap_embeds.size(-1))
+        )
+        weights = weights * (valid & found)[:, None]
+        weights = weights / valid.sum(dim=1).clamp_min(1)[:, None, None]
+        return torch.bmm(weights, node_features.float())
+
     def forward(
         self, txt_ids, txt_lens, traj_view_img_fts, traj_view_dep_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types, 
         traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, traj_vpids, traj_cand_vpids,
@@ -900,36 +937,7 @@ class GlocalTextPathCMT(BertPreTrainedModel):
                 graph_sprels=gmap_pair_dists,
             )#8,17,768
 
-        g2b_map = []
-        for bs in range(len(bev_path_idxs)):
-            id, = np.where(bev_path_idxs[bs]!=-1)
-            bev_path_id = bev_path_idxs[bs][id]
-            grid_y, grid_x = np.divmod(bev_path_id,self.bev_dim)
-            line_point = np.concatenate([grid_x[np.newaxis, :], grid_y[np.newaxis, :]], axis=0)
-            line_point = np.repeat(line_point[np.newaxis, :, :], self.bev_dim, axis=0)
-            line_point = np.repeat(line_point[np.newaxis, :, :, :], self.bev_dim, axis=0)
-            x, y = np.linspace(0,self.bev_dim-1,self.bev_dim), np.linspace(0,self.bev_dim-1,self.bev_dim)
-            xv, yv = np.meshgrid(x,y)
-            all_point = np.concatenate([yv[:, :, np.newaxis], xv[:, :, np.newaxis]], axis=2)
-            all_point = np.repeat(all_point[:, :, :, np.newaxis], line_point.shape[-1], axis=3)
-            dis_map_ = np.sqrt(np.sum((all_point - line_point)**2, axis=2))
-            dis_map_ = (np.max(dis_map_) - dis_map_)/(np.max(dis_map_) - np.min(dis_map_))
-
-            for kk in range(dis_map_.shape[2]): 
-                dis_map_[:,:,kk] = (1 - (np.max(dis_map_[:,:,kk]) - dis_map_[:,:,kk])/(np.max(dis_map_[:,:,kk]) - np.min(dis_map_[:,:,kk]))) / id.shape[0]
-  
-
-            dis_map_ = torch.tensor(dis_map_).to(device)
-            feature_map = torch.zeros([BEV_DIM, BEV_DIM]).unsqueeze(2).to(device)
-            for kk in range(id.shape[0]):
-                index, = torch.where(gmap_step_ids[bs]==id[kk]+1)
-                feature = (gmap_embeds[bs][index.item()].unsqueeze(0)).unsqueeze(0)
-                feature = feature.expand(BEV_DIM, BEV_DIM, -1)
-                feature_map = feature_map +  feature* dis_map_[:,:,kk].unsqueeze(2)#12,12,768
-            feature_map = feature_map.reshape([-1, feature_map.shape[2]])#144,768
-            g2b_map.append(feature_map)
-
-        g2b_map = torch.stack(g2b_map, dim=0).to(dtype=torch.float32)#bs, 144 768
+        g2b_map = self._node_to_cell(gmap_embeds, gmap_step_ids, bev_path_idxs)
         # bev embeds
         bev_embeds, obj_embeds = self.local_encoder(
             txt_embeds, txt_masks,
