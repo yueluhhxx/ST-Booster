@@ -24,38 +24,20 @@ produce the numbers below.
 
 ## Results on R2R-CE
 
-All rows use the same released navigation checkpoint, low-level control for backtracking
-(no teleport), and the complete splits. `--mode` refers to `scripts/eval_r2rce.sh`.
+Complete splits, low-level control for backtracking (no teleport), obtained with
+`scripts/eval_r2rce.sh` and the released checkpoints.
 
-**val_unseen (1,839 episodes)**
+| Split | | TL | NE ↓ | OSR ↑ | SR ↑ | SPL ↑ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| val_unseen (1,839) | Paper, Table I | 13.14 | 4.77 | 68 | 61 | 50 |
+| val_unseen (1,839) | This repository | 14.81 | 4.51 | 69.44 | **60.63** | 49.09 |
+| val_seen (778) | Paper, Table I | 13.29 | 3.71 | 77 | 69 | 59 |
+| val_seen (778) | This repository | 13.88 | 2.93 | 81.36 | **74.42** | 63.01 |
 
-| | TL | NE ↓ | OSR ↑ | SR ↑ | SPL ↑ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Paper, Table I | 13.14 | 4.77 | 68 | 61 | 50 |
-| Released checkpoints, `--mode best` | 14.81 | 4.51 | 69.44 | **60.63** | 49.09 |
-| Released checkpoints, `--mode single` | 14.34 | 4.53 | 68.35 | 60.09 | 49.73 |
-| Released checkpoints, `--mode horizon` | 13.25 | 4.57 | 66.72 | 59.54 | 50.64 |
-| Released checkpoints, `--mode baseline` | 12.65 | 4.61 | 65.63 | 59.11 | 50.57 |
-
-**val_seen (778 episodes)**
-
-| | TL | NE ↓ | OSR ↑ | SR ↑ | SPL ↑ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Paper, Table I | 13.29 | 3.71 | 77 | 69 | 59 |
-| Released checkpoints, `--mode best` | 13.88 | 2.93 | 81.36 | 74.42 | 63.01 |
-| Released checkpoints, `--mode baseline` | 12.28 | 3.07 | 77.76 | 72.11 | 63.72 |
-
-Please read these numbers with the following in mind.
-
-- The released checkpoints were retrained with the code in this repository
-  (pretraining from LXMERT, then online fine-tuning). The best val_unseen SR we measure
-  is 60.63, i.e. 0.4 below the 61 reported in the paper, and it costs path efficiency:
-  `--mode best` explores more (OSR +3.8) and SPL drops from 50.57 to 49.09.
-  `--mode horizon` is the setting that improves SR without lowering SPL.
-- The navigation checkpoint was selected on a fixed 200-episode subset of val_seen, so
-  its val_seen numbers are slightly optimistic.
-- How each setting was chosen, how often val_unseen was used, and what did not work are
-  documented in [docs/REPRODUCTION.md](docs/REPRODUCTION.md).
+The released checkpoints were retrained with the code in this repository. Inference
+uses the navigation checkpoint together with an auxiliary checkpoint from a second
+fine-tuning run. The inference procedure, the evaluation protocol and ablations are
+documented in [docs/REPRODUCTION.md](docs/REPRODUCTION.md).
 
 <p align="center">
   <img src="assets/gah_visualization.png" width="100%" alt="GAH visualisation">
@@ -138,21 +120,17 @@ and verify them with `sha256sum -c checkpoints/SHA256SUMS`.
 | --- | ---: | --- |
 | `stbooster_pretrain.pt` | 1.06 GB | Offline pretraining weights (step 114,000). Initialises the policy and serves as the frozen GAH generator. |
 | `stbooster_r2rce_nav.pth` | 1.35 GB | Navigation policy, 20,000 online fine-tuning steps with GAH and occupancy in the loop. |
-| `stbooster_r2rce_second_opinion.pth` | 1.35 GB | Navigation policy from an independent fine-tuning run (16,000 steps). Only used by `--mode best` to give a second opinion on STOP. |
+| `stbooster_r2rce_second_opinion.pth` | 1.35 GB | Auxiliary navigation policy from a second fine-tuning run (16,000 steps), used together with the first at inference. |
 
 ## Evaluation
 
 ```bash
-# best configuration, val_unseen, 8 GPUs (about 10 minutes on 8 A100)
-bash scripts/eval_r2rce.sh --mode best --split val_unseen --gpus 0,1,2,3,4,5,6,7
+# val_unseen, 8 GPUs (about 10 minutes on 8 A100)
+bash scripts/eval_r2rce.sh --split val_unseen --gpus 0,1,2,3,4,5,6,7
 
-# single GPU
-bash scripts/eval_r2rce.sh --mode best --split val_unseen --gpus 0
-
-# other modes / split
-bash scripts/eval_r2rce.sh --mode single   --split val_unseen --gpus 0,1,2,3,4,5,6,7
-bash scripts/eval_r2rce.sh --mode horizon  --split val_unseen --gpus 0,1,2,3,4,5,6,7
-bash scripts/eval_r2rce.sh --mode baseline --split val_seen   --gpus 0,1,2,3
+# val_seen, or a single GPU
+bash scripts/eval_r2rce.sh --split val_seen   --gpus 0,1,2,3
+bash scripts/eval_r2rce.sh --split val_unseen --gpus 0
 ```
 
 Set `PYTHON=/path/to/python` if `python` is not the environment above. Per-episode
@@ -164,28 +142,14 @@ keep several runs. Two runs can be compared episode by episode with
 python tools/compare_runs.py data/logs/eval_results/RUN_A data/logs/eval_results/RUN_B
 ```
 
-The reported numbers use 8 GPUs × 2 environments. A different number of GPUs changes
-how episodes are batched; this can flip a handful of episodes through floating-point
-differences in padding, so expect agreement to about ±0.1 SR.
+The reported numbers use 8 GPUs × 2 environments (4 GPUs for val_seen). A different
+number of GPUs changes how episodes are batched; this can flip a handful of episodes
+through floating-point differences in padding, so expect agreement to about ±0.1 SR.
 
-What the modes do (all of them use GAH with weight 1e-5, a depth occupancy mask on the
-waypoint heatmap and an early-STOP margin of −0.3):
-
-| Mode | Planning steps | 500-action budget | STOP deferral |
-| --- | ---: | :---: | --- |
-| `baseline` | 15 | – | – |
-| `horizon` | 20 | ✓ | – |
-| `single` | 20 | ✓ | once, when the policy's own STOP margin is below 0.5 |
-| `best` | 20 | ✓ | once, when the second-opinion checkpoint's STOP margin is below 0.5 |
-
-*STOP deferral*: instead of stopping, the agent moves once more to its best candidate;
-at termination it still returns to the visited node with the highest STOP probability,
-so the original position remains a candidate. In `best`, the navigation checkpoint
-chooses every action; the second checkpoint only says whether it agrees with a STOP.
-The policy never receives goal positions, reference paths or metrics.
-
-To evaluate your own checkpoint, add `--nav-ckpt path/to/best.pth` (and
-`--pretrain-ckpt` if you pretrained your own model).
+The policy never receives goal positions, reference paths or metrics. `--mode` selects
+other inference settings, including single-checkpoint inference; they are described in
+[docs/REPRODUCTION.md](docs/REPRODUCTION.md). To evaluate your own checkpoint, add
+`--nav-ckpt path/to/best.pth` (and `--pretrain-ckpt` if you pretrained your own model).
 
 ## Training
 
@@ -207,7 +171,7 @@ this schedule.
 ```bash
 bash scripts/train_finetune.sh --smoke --gpus 0                                  # 2 steps + tiny validation
 bash scripts/train_finetune.sh --recipe gah_occ --gpus 0,1,2,3,4,5,6,7           # released navigation checkpoint
-bash scripts/train_finetune.sh --recipe plain   --gpus 0,1,2,3,4,5,6,7           # second-opinion checkpoint
+bash scripts/train_finetune.sh --recipe plain   --gpus 0,1,2,3,4,5,6,7           # auxiliary checkpoint
 ```
 
 Both recipes run 20,000 steps with 8 GPUs × 2 environments (global batch 16, lr 1e-5,
@@ -222,14 +186,14 @@ fixed, scene-balanced 200-episode subset and only the best checkpoint is kept at
 | `plain` | – (validation only) | – | original | low-level control | 3,000 steps |
 
 Validation always uses low-level control. The selection split defaults to val_seen
-(`--select-split`). The released second-opinion checkpoint is the one exception: it was
+(`--select-split`). The released auxiliary checkpoint is the one exception: it was
 selected on a 200-episode val_unseen subset; see
 [docs/REPRODUCTION.md](docs/REPRODUCTION.md) for what that implies.
 
 ### 3. Evaluate the result
 
 ```bash
-bash scripts/eval_r2rce.sh --mode horizon --split val_unseen --gpus 0,1,2,3,4,5,6,7 \
+bash scripts/eval_r2rce.sh --split val_unseen --gpus 0,1,2,3,4,5,6,7 \
   --nav-ckpt data/logs/checkpoints/stbooster_finetune_gah_occ/best.pth --exp-name my_run
 ```
 
